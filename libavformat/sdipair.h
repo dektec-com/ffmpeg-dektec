@@ -72,6 +72,33 @@ int ff_sdi_pair_add_video(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
 int ff_sdi_pair_add_audio(SdiPair *pair, const AVPacket *pkt, AVRational time_base);
 
 /**
+ * Pair the packets of a data stream too: each goes with the frame of its timestamp, and
+ * a frame waits for its data until the next frame's image or later data comes. Call it
+ * before adding any packet.
+ * @return 0, or a negative error code
+ */
+int ff_sdi_pair_expect_data(SdiPair *pair);
+
+/**
+ * Add a packet of the data stream, whose timestamps count in time_base. The pairing
+ * takes a reference. A packet for a frame already taken is left out, and counted.
+ * @return 0, or a negative error code
+ */
+int ff_sdi_pair_add_data(SdiPair *pair, const AVPacket *pkt, AVRational time_base);
+
+/**
+ * Move the next data packet of the frame taken last into pkt, in the order they came.
+ * Packets of frames before it are dropped, and counted.
+ * @return 1 with a packet, 0 when that frame has no more
+ */
+int ff_sdi_pair_take_data(SdiPair *pair, AVPacket *pkt);
+
+/**
+ * The data packets left out or dropped since the last call.
+ */
+int ff_sdi_pair_data_late(SdiPair *pair);
+
+/**
  * Tell whether the next frame can be taken with nb_samples samples: its image is there,
  * and so is its audio, or the audio is too late to wait for. With flush set, any image
  * there is ready, its audio or not.

@@ -51,6 +51,7 @@ typedef struct SDIDemuxContext {
     int option_no_header;  ///< option to disable file header
     int threads;           ///< option threads, FF_SDI_THREADS_AUTO, 1 or more
     int v210;              ///< option v210: the video as v210 packets
+    int smpte2038;         ///< option smpte2038: an ST 2038 stream of the ancillary data
 
     const struct SdiInfo *sdi_info; ///< constants for the standard used
     int vidstd;                     ///< the standard's DTAPI_VIDSTD_ code
@@ -214,6 +215,11 @@ static int sdi_setup(AVFormatContext *s)
             (sdi->level_b ? 2 : 1));
     if (ret < 0)
         return ret;
+    if (sdi->smpte2038) {
+        ret = ff_sdi_unpacker_add_anc_stream(sdi->unpacker, s);
+        if (ret < 0)
+            return ret;
+    }
 
     // Set packet size to read full frames.
     s->packet_size = sdi->frame_size;
@@ -364,8 +370,9 @@ static int sdi_read_header(AVFormatContext *s)
 
 /*
  * Read one packet: the image of the next frame in the file, which CDTAPI's parser takes
- * apart, or the frame's audio, which goes out with the next call. The audio stream is
- * added with the first frame that carries audio, in the frame's channels.
+ * apart, or the frame's audio, which goes out with the next call, or with the smpte2038
+ * option one line of its ancillary packets after that. The audio stream is added with
+ * the first frame that carries audio, in the frame's channels.
  *
  * In 3G level B a frame of the file holds two pictures: field 1's image and audio go
  * out, then field 2's, each numbered as a picture, field 1 even and field 2 odd.
@@ -379,6 +386,8 @@ static int sdi_read_packet(AVFormatContext *s, AVPacket *pkt)
     int ret;
 
     ret = ff_sdi_unpacker_audio(sdi->unpacker, pkt);
+    if (ret == 0)
+        ret = ff_sdi_unpacker_anc(sdi->unpacker, pkt);
     if (ret != 0)
         return ret < 0 ? ret : 0;
 
@@ -459,6 +468,7 @@ static const AVOption options[] = {
     { "threads", "threads a frame is taken apart over: auto, 1 for one, or more", offsetof(SDIDemuxContext, threads), AV_OPT_TYPE_INT, { .i64 = FF_SDI_THREADS_AUTO }, 0, INT_MAX, AV_OPT_FLAG_DECODING_PARAM, "threads" },
     { "auto", "4 threads, and as many pieces as the standard calls for", 0, AV_OPT_TYPE_CONST, { .i64 = FF_SDI_THREADS_AUTO }, 0, 0, AV_OPT_FLAG_DECODING_PARAM, "threads" },
     { "v210", "give the video as v210 packets rather than wrapped yuv422p10le frames", offsetof(SDIDemuxContext, v210), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+    { "smpte2038", "give the ancillary data as an SMPTE ST 2038 data stream", offsetof(SDIDemuxContext, smpte2038), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
 
     { NULL },
 };

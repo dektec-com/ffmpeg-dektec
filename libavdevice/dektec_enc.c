@@ -682,6 +682,9 @@ static int outpchannel_write_header(AVFormatContext *s)
                               video_stream, audio_stream, -1);
     if (ret < 0)
         return ret;
+    ret = ff_sdi_packer_find_anc_stream(context->packer, s);
+    if (ret < 0)
+        return ret;
 
     return 1;
 }

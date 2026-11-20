@@ -1,0 +1,20 @@
+sdi demuxer:
+0 line   12 Y offset    0 61/01 n   6 words 161 162 263 checksum ok
+0 line   12 Y offset   13 41/05 n   4 words 241 242 143 checksum ok
+0 line  100 Y offset 1444 60/60 n   8 words 260 161 162 checksum ok
+0.04 line   12 Y offset    0 61/01 n   6 words 271 272 173 checksum ok
+0.04 line   12 Y offset   13 41/05 n   4 words 151 152 253 checksum ok
+0.04 line  100 Y offset 1444 60/60 n   8 words 170 271 272 checksum ok
+0.08 line   12 Y offset    0 61/01 n   6 words 281 282 183 checksum ok
+0.08 line   12 Y offset   13 41/05 n   4 words 161 162 263 checksum ok
+0.08 line  100 Y offset 1444 60/60 n   8 words 180 281 282 checksum ok
+mpegts:
+1.4 line   12 Y offset    0 61/01 n   6 words 161 162 263 checksum ok
+1.4 line   12 Y offset   13 41/05 n   4 words 241 242 143 checksum ok
+1.4 line  100 Y offset 1444 60/60 n   8 words 260 161 162 checksum ok
+1.44 line   12 Y offset    0 61/01 n   6 words 271 272 173 checksum ok
+1.44 line   12 Y offset   13 41/05 n   4 words 151 152 253 checksum ok
+1.44 line  100 Y offset 1444 60/60 n   8 words 170 271 272 checksum ok
+1.48 line   12 Y offset    0 61/01 n   6 words 281 282 183 checksum ok
+1.48 line   12 Y offset   13 41/05 n   4 words 161 162 263 checksum ok
+1.48 line  100 Y offset 1444 60/60 n   8 words 180 281 282 checksum ok

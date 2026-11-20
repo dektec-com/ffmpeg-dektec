@@ -108,6 +108,7 @@ typedef struct DekTecDemuxContext {
     int64_t signal_timeout;         // How long to wait for a signal; negative: no limit
     int threads;                    // The threads option: FF_DEKTEC_THREADS_AUTO, 1 or 2+
     int v210;                       // The v210 option: SDI video as v210 packets
+    int smpte2038;                  // The smpte2038 option: an ST 2038 stream of the ANC
     int has_signal;
     int64_t signal_lost_ts;
     DtDetVidStd detected_standard;
@@ -116,7 +117,8 @@ typedef struct DekTecDemuxContext {
     int vidstd;                     // The SDI standard's DTAPI_VIDSTD_ code
     int warned_vidstd;              // Whether frames of another standard were logged
     int64_t frame_number;           // The number of the next frame taken apart
-    AVPacket *queued[2 * PROBE_FRAMES]; // The packets of the frames read to find the streams
+    AVPacket **queued;              // The packets of the frames read to find the streams
+    int queued_room;                // The room in queued
     int nb_queued;
     int next_queued;
 
@@ -219,8 +221,18 @@ static int take_frame(AVFormatContext *s, AVPacket *pkt)
  */
 static int queue_packet(DekTecDemuxContext *context, AVPacket *pkt)
 {
-    AVPacket *queued = av_packet_alloc();
+    AVPacket *queued;
 
+    if (context->nb_queued == context->queued_room) {
+        int room = FFMAX(2 * context->queued_room, 2 * PROBE_FRAMES);
+        AVPacket **more = av_realloc_array(context->queued, room, sizeof(*more));
+
+        if (!more)
+            return AVERROR(ENOMEM);
+        context->queued = more;
+        context->queued_room = room;
+    }
+    queued = av_packet_alloc();
     if (!queued)
         return AVERROR(ENOMEM);
     av_packet_move_ref(queued, pkt);
@@ -272,8 +284,12 @@ static int probe_frames(AVFormatContext *s)
             ret = ff_sdi_unpacker_add_audio_stream(context->unpacker, s, nb_channels);
             if (ret >= 0 && ff_sdi_unpacker_audio(context->unpacker, pkt) > 0)
                 ret = queue_packet(context, pkt);
-            break;
         }
+        // The frame's lines of ancillary packets, with the smpte2038 option
+        while (ret >= 0 && (ret = ff_sdi_unpacker_anc(context->unpacker, pkt)) > 0)
+            ret = queue_packet(context, pkt);
+        if (ret < 0 || nb_channels > 0)
+            break;
     }
     av_packet_free(&pkt);
     return ret;
@@ -571,6 +587,11 @@ static int inpchannel_read_header(AVFormatContext *s)
     ret = ff_sdi_unpacker_add_video_stream(context->unpacker, s, 0);
     if (ret < 0)
         return ret;
+    if (context->smpte2038) {
+        ret = ff_sdi_unpacker_add_anc_stream(context->unpacker, s);
+        if (ret < 0)
+            return ret;
+    }
     // The stream's colour from the payload ID detected; without one, from the first frame
     ff_sdi_unpacker_set_vpid(context->unpacker, context->detected_standard.Vpid);
 
@@ -613,6 +634,8 @@ static int inpchannel_read_packet(AVFormatContext *s, AVPacket *pkt)
                 ret = pkt->stream_index == 0 ? 0 : 1;
             } else {
                 ret = ff_sdi_unpacker_audio(context->unpacker, pkt);
+                if (ret == 0)
+                    ret = ff_sdi_unpacker_anc(context->unpacker, pkt);
                 if (ret == 0)
                     ret = take_frame(s, pkt);
             }
@@ -710,6 +733,7 @@ static int inpchannel_read_close(AVFormatContext *s)
     ff_sdi_unpacker_free(&context->unpacker);
     for (int i = context->next_queued; i < context->nb_queued; i++)
         av_packet_free(&context->queued[i]);
+    av_freep(&context->queued);
 
     av_log(s, AV_LOG_INFO, "Total frames received: %"PRId64"\n", context->frame_count);
     av_log(s, AV_LOG_INFO, "Total overflows: %"PRId64"\n", context->total_overflows);
@@ -1769,6 +1793,7 @@ static const AVOption options[] = {
     { "threads", "threads an SDI frame is taken apart over: auto, 1 for one, or more", OFFSET(threads), AV_OPT_TYPE_INT, { .i64 = FF_DEKTEC_THREADS_AUTO }, 0, INT_MAX, AV_OPT_FLAG_DECODING_PARAM, "threads"},
     { "auto", "4 threads, and as many pieces as the standard calls for", 0, AV_OPT_TYPE_CONST, { .i64 = FF_DEKTEC_THREADS_AUTO }, 0, 0, AV_OPT_FLAG_DECODING_PARAM, "threads"},
     { "v210", "give SDI video as v210 packets rather than wrapped yuv422p10le frames", OFFSET(v210), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+    { "smpte2038", "give SDI's ancillary data as an SMPTE ST 2038 data stream", OFFSET(smpte2038), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
 
     { "pt",   "RTP payload type", OFFSET(pt),    AV_OPT_TYPE_INT, {.i64 = 96}, 96, 127, AV_OPT_FLAG_DECODING_PARAM, NULL},
 

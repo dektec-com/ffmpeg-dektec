@@ -44,6 +44,9 @@
 /* The silence written into a gap at a time. */
 #define SILENCE_SAMPLES 1024
 
+/* The most data packets the pairing holds; with more, the oldest is dropped. */
+#define MAX_DATA 4096
+
 struct SdiPair {
     AVRational frame_rate;
     int sample_size;             ///< bytes per sample, every channel; 0 without audio
@@ -58,6 +61,14 @@ struct SdiPair {
     AVFifo *audio;               ///< the samples not taken yet
     int64_t audio_start;         ///< number of the first sample in audio; INT64_MIN before any
     uint8_t *silence;            ///< SILENCE_SAMPLES samples of silence
+
+    int has_data;                ///< whether a data stream goes with the frames
+    AVPacket **data;             ///< its packets not taken yet, in the order they came
+    int64_t *data_frames;        ///< the frame number of each
+    int nb_data;
+    int64_t last_data_frame;     ///< the frame of the data packet added last; INT64_MIN
+    int64_t taken_frame;         ///< the frame taken last; INT64_MIN before any
+    int data_late;               ///< data packets dropped as late since the last count
 };
 
 /* The number of the first sample of frame number frame, at the nominal rate. */
@@ -106,6 +117,8 @@ SdiPair *ff_sdi_pair_alloc(AVRational frame_rate, int sample_size)
     pair->sample_size = sample_size;
     pair->next_frame = INT64_MIN;
     pair->audio_start = INT64_MIN;
+    pair->last_data_frame = INT64_MIN;
+    pair->taken_frame = INT64_MIN;
     if (sample_size > 0) {
         pair->audio = av_fifo_alloc2(SAMPLE_RATE / 5, sample_size, AV_FIFO_FLAG_AUTO_GROW);
         pair->silence = av_mallocz((size_t)SILENCE_SAMPLES * sample_size);
@@ -125,6 +138,10 @@ void ff_sdi_pair_free(SdiPair **pair)
         return;
     for (int i = 0; i < (*pair)->nb_images; i++)
         av_packet_free(&(*pair)->images[i]);
+    for (int i = 0; i < (*pair)->nb_data; i++)
+        av_packet_free(&(*pair)->data[i]);
+    av_freep(&(*pair)->data);
+    av_freep(&(*pair)->data_frames);
     av_fifo_freep2(&(*pair)->audio);
     av_freep(&(*pair)->silence);
     av_freep(pair);
@@ -224,6 +241,87 @@ int ff_sdi_pair_add_audio(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
     return 0;
 }
 
+int ff_sdi_pair_expect_data(SdiPair *pair)
+{
+    pair->data = av_calloc(MAX_DATA, sizeof(*pair->data));
+    pair->data_frames = av_calloc(MAX_DATA, sizeof(*pair->data_frames));
+    if (!pair->data || !pair->data_frames)
+        return AVERROR(ENOMEM);
+    pair->has_data = 1;
+    return 0;
+}
+
+/* Drop data packet i. */
+static void drop_data(SdiPair *pair, int i)
+{
+    av_packet_free(&pair->data[i]);
+    pair->nb_data--;
+    memmove(pair->data + i, pair->data + i + 1, (pair->nb_data - i) * sizeof(*pair->data));
+    memmove(pair->data_frames + i, pair->data_frames + i + 1,
+            (pair->nb_data - i) * sizeof(*pair->data_frames));
+}
+
+/*
+ * A data packet without a timestamp goes with the frame after the one taken last.
+ */
+int ff_sdi_pair_add_data(SdiPair *pair, const AVPacket *pkt, AVRational time_base)
+{
+    int64_t frame;
+    int ret;
+
+    if (!pair->has_data)
+        return 0;
+    if (pkt->pts != AV_NOPTS_VALUE)
+        frame = av_rescale_q_rnd(pkt->pts, time_base, av_inv_q(pair->frame_rate),
+                                 AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    else
+        frame = pair->taken_frame == INT64_MIN ? 0 : pair->taken_frame + 1;
+    if (pair->taken_frame != INT64_MIN && frame <= pair->taken_frame) {
+        pair->data_late++;
+        return 0;
+    }
+    if (pair->nb_data == MAX_DATA) {
+        drop_data(pair, 0);
+        pair->data_late++;
+    }
+
+    pair->data[pair->nb_data] = av_packet_alloc();
+    if (!pair->data[pair->nb_data])
+        return AVERROR(ENOMEM);
+    ret = av_packet_ref(pair->data[pair->nb_data], pkt);
+    if (ret < 0) {
+        av_packet_free(&pair->data[pair->nb_data]);
+        return ret;
+    }
+    pair->data_frames[pair->nb_data++] = frame;
+    pair->last_data_frame = frame;
+    return 0;
+}
+
+int ff_sdi_pair_take_data(SdiPair *pair, AVPacket *pkt)
+{
+    for (int i = 0; i < pair->nb_data; i++) {
+        if (pair->data_frames[i] < pair->taken_frame) {
+            // A frame that went without it, such as one that was dropped
+            drop_data(pair, i--);
+            pair->data_late++;
+        } else if (pair->data_frames[i] == pair->taken_frame) {
+            av_packet_move_ref(pkt, pair->data[i]);
+            drop_data(pair, i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int ff_sdi_pair_data_late(SdiPair *pair)
+{
+    int late = pair->data_late;
+
+    pair->data_late = 0;
+    return late;
+}
+
 /* The number of the first sample of the next frame to take, which is the first image's:
  * an image after a gap starts at its own nominal sample. */
 static int64_t first_image_sample(const SdiPair *pair)
@@ -237,7 +335,14 @@ int ff_sdi_pair_ready(const SdiPair *pair, int nb_samples, int flush)
 {
     if (pair->nb_images == 0)
         return 0;
-    if (pair->sample_size == 0 || flush || pair->nb_images >= MAX_IMAGES_AHEAD)
+    if (flush || pair->nb_images >= MAX_IMAGES_AHEAD)
+        return 1;
+    // The data of a frame may come after its image, but not after the next one's
+    if (pair->has_data && pair->nb_images < 2 &&
+        (pair->last_data_frame == INT64_MIN ||
+         pair->last_data_frame <= pair->image_frames[0]))
+        return 0;
+    if (pair->sample_size == 0)
         return 1;
     if (pair->audio_start == INT64_MIN)
         return 0;
@@ -253,6 +358,7 @@ int ff_sdi_pair_take(SdiPair *pair, AVPacket *video, uint8_t *samples, int nb_sa
 
     first = first_image_sample(pair);
     pair->next_frame = pair->image_frames[0];
+    pair->taken_frame = pair->image_frames[0];
     av_packet_move_ref(video, pair->images[0]);
     av_packet_free(&pair->images[0]);
     pair->nb_images--;

@@ -448,6 +448,31 @@ fate-sdi-colour-bt601-1080i50: CMD = sdi_colour $(call SDI_COLOUR_SRC,1920x1080,
 FATE_SDI_COLOUR += fate-sdi-colour-v210-1080i50
 fate-sdi-colour-v210-1080i50: CMD = sdi_colour -f lavfi -i testsrc=s=1920x1080:r=25 -t 0.08 -vf $(SDI_COLOUR_VF_HLG),scale,format=yuv422p10le -c:v v210 -flags +bitexact -fflags +bitexact -sdi_standard HD1080i
 
+# The ancillary packets of an ST 2038 stream go into the frames, and the demuxer gives
+# them back, as an ST 2038 stream that goes into MPEG-TS: on their lines and places, in
+# the order of the places, the VANC that fits no more on the second link of 2160p; the
+# payload ID, audio and a VANC packet on an active line left out
+SDI_2038_API = $(APITESTSDIR)/api-smpte2038-test$(EXESUF)
+SDI_2038_VF_I = setfield=tff,scale,format=yuv422p10le
+SDI_2038_VF_P = scale,format=yuv422p10le
+SDI_2038_SRC = -f lavfi -i testsrc=s=$(1):r=$(2) -frames:v 3 -vf $(3) \
+               -flags +bitexact -fflags +bitexact -sdi_standard $(4)
+
+FATE_SDI_2038 += fate-sdi-smpte2038-576i50
+fate-sdi-smpte2038-576i50: CMD = sdi_smpte2038 $(SDI_2038_API) sd 25 1 $(call SDI_2038_SRC,720x576,25,$(SDI_2038_VF_I),SD576i)
+
+FATE_SDI_2038 += fate-sdi-smpte2038-1080i50
+fate-sdi-smpte2038-1080i50: CMD = sdi_smpte2038 $(SDI_2038_API) hd 25 1 $(call SDI_2038_SRC,1920x1080,25,$(SDI_2038_VF_I),HD1080i)
+
+FATE_SDI_2038 += fate-sdi-smpte2038-1080p50b
+fate-sdi-smpte2038-1080p50b: CMD = sdi_smpte2038 $(SDI_2038_API) levelb 50 1 $(call SDI_2038_SRC,1920x1080,50,$(SDI_2038_VF_P),3GB1080p)
+
+FATE_SDI_2038 += fate-sdi-smpte2038-2160p50
+fate-sdi-smpte2038-2160p50: CMD = sdi_smpte2038 $(SDI_2038_API) uhd 50 1 $(call SDI_2038_SRC,3840x2160,50,$(SDI_2038_VF_P),12G2160p)
+
+$(FATE_SDI_2038): $(SDI_2038_API)
+$(FATE_SDI_2038): CMP = diff
+
 SDI_A_DEPS = SDI_MUXER LAVFI_INDEV TESTSRC_FILTER SINE_FILTER SETFIELD_FILTER SCALE_FILTER \
              FORMAT_FILTER ARESAMPLE_FILTER AFORMAT_FILTER SETTB_FILTER ASETTB_FILTER \
              WRAPPED_AVFRAME_ENCODER PCM_S24LE_ENCODER MD5_PROTOCOL
@@ -457,6 +482,8 @@ FATE_SDI_A-$(call ALLYES, $(SDI_A_DEPS) SDI_DEMUXER WRAPPED_AVFRAME_DECODER \
              RAWVIDEO_ENCODER PCM_S24LE_DECODER FRAMEMD5_MUXER) += $(FATE_SDI_RT)
 FATE_SDI_A-$(call ALLYES, $(SDI_A_DEPS) SDI_DEMUXER WRAPPED_AVFRAME_DECODER \
              SETPARAMS_FILTER SETSAR_FILTER V210_ENCODER FFPROBE) += $(FATE_SDI_COLOUR)
+FATE_SDI_A-$(call ALLYES, $(SDI_A_DEPS) SDI_DEMUXER MPEGTS_MUXER MPEGTS_DEMUXER \
+             FILE_PROTOCOL) += $(FATE_SDI_2038)
 
 FATE_SDI += $(FATE_SDI-yes) $(FATE_SDI_A-yes)
 FATE-$(call ALLYES, SDI_MUXER LAVFI_INDEV TESTSRC_FILTER SETFIELD_FILTER SCALE_FILTER FORMAT_FILTER WRAPPED_AVFRAME_ENCODER MD5_PROTOCOL) += $(FATE_SDI)

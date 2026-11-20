@@ -1149,6 +1149,15 @@ has a colorimetry that SMPTE ST 2048-1's Color VANC packet describes, which is
 logged once. In SD the sample aspect ratio is 16:15 or 64:45 in 625 lines, and
 8:9 or 32:27 in 525, for 4:3 or 16:9.
 
+With the @option{smpte2038} option the demuxer also gives the frames'
+ancillary data as a data stream of @code{smpte_2038}, as SMPTE ST 2038 carries
+it in MPEG-TS: one packet per line that carries ancillary packets, with the
+timestamp of the frame's image, each ancillary packet with its line, its luma
+or chroma stream, its horizontal offset from SAV and its words as the frame has
+them. The audio and the payload ID are left out, as the audio and video streams
+carry them; the packets of every link go into the one stream. A packet whose
+checksum was wrong goes on with a right one, which is logged once.
+
 A file of 3G level B holds two pictures in each frame, field 1 and field 2 of
 a 3G interface of half the picture rate. The demuxer gives them one after the
 other, each with its own image and the audio it carries, and the video counts
@@ -1183,6 +1192,10 @@ Set the SDI standard of a file without a header, in the form of the
 Give the video as @code{v210} packets rather than @code{wrapped_avframe} frames
 in @code{yuv422p10}, so that it can be copied into MOV or MXF without a
 conversion. Default is disabled.
+
+@item smpte2038 @var{bool}
+Give the ancillary data as a data stream of @code{smpte_2038}. Default is
+disabled.
 
 @item threads
 Set the number of threads a frame's image is taken apart over. @samp{auto},

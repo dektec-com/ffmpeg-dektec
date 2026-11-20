@@ -302,6 +302,32 @@ sdi_colour(){
         $(target_path $srcfile)
 }
 
+# sdi_smpte2038 API PROFILE RATE_NUM RATE_DEN ARGS... has the program API, of
+# tests/api/api-smpte2038-test.c, write an MPEG-TS file with an ST 2038 stream of 3
+# frames of PROFILE at RATE_NUM/RATE_DEN; makes an .sdi file with the sdi muxer from the
+# video of ARGS and that stream; and lists the ancillary packets the sdi demuxer reads
+# back from it, and those of the ST 2038 stream it gives, copied into MPEG-TS.
+sdi_smpte2038(){
+    api=$1
+    profile=$2
+    num=$3
+    den=$4
+    shift 4
+    srcfile="${outdir}/${test}.ts"
+    sdifile="${outdir}/${test}.sdi"
+    tsfile="${outdir}/${test}-out.ts"
+    cleanfiles="$cleanfiles $srcfile $sdifile $tsfile"
+    run $api write $(target_path $srcfile) $profile $num $den 3 || return
+    ffmpeg -y -i $(target_path $srcfile) "$@" -map 1:v -map 0:d -c:d copy \
+        -f sdi $(target_path $sdifile) || return
+    echo "sdi demuxer:"
+    run $api read $(target_path $sdifile) sdi smpte2038=1 || return
+    ffmpeg -y -f sdi -smpte2038 1 -i $(target_path $sdifile) -map 0:d -c copy \
+        -flags +bitexact -fflags +bitexact -f mpegts $(target_path $tsfile) || return
+    echo "mpegts:"
+    run $api read $(target_path $tsfile)
+}
+
 # A path for an environment variable, which MSYS2 does not translate for a Windows
 # program as it translates its arguments.
 dektec_env_path(){
@@ -387,6 +413,35 @@ dektec_sdi_colour(){
         run ffprobe${PROGSUF}${EXECSUF} -bitexact -v error -select_streams v \
         -read_intervals %+#2 -show_entries $SDI_COLOUR_ENTRIES -of compact \
         -f dektec 9217800001:1
+}
+
+# dektec_sdi_smpte2038 API VIDSTD STANDARD PROFILE RATE_NUM RATE_DEN ARGS... has the
+# program API write an MPEG-TS file with an ST 2038 stream of 10 frames of PROFILE at
+# RATE_NUM/RATE_DEN, as many as ARGS' 0.4 seconds at 25 Hz; sends the video and audio of ARGS with that stream in the sdi
+# standard STANDARD through port 3 into a file; plays that file on port 1 as the video
+# standard VIDSTD; and lists the ancillary packets of the first frames of the ST 2038
+# stream the input gives, copied into MPEG-TS until 12 of its packets went out.
+dektec_sdi_smpte2038(){
+    api=$1
+    vidstd=$2
+    standard=$3
+    profile=$4
+    num=$5
+    den=$6
+    shift 6
+    srcfile="${outdir}/${test}.ts"
+    sdifile="${outdir}/${test}.sdi"
+    tsfile="${outdir}/${test}-out.ts"
+    cleanfiles="$cleanfiles $srcfile $sdifile $tsfile"
+    rm -f $sdifile
+    run $api write $(target_path $srcfile) $profile $num $den 10 || return
+    CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=3:$(dektec_env_path $sdifile) \
+        ffmpeg -i $(target_path $srcfile) "$@" -map 1:v -map 2:a -map 0:d -c:d copy \
+        -sdi_standard $standard -f dektec 9217800001:3 || return
+    CDTAPI_SIM=1 CDTAPI_SIM_REALTIME=0 CDTAPI_SIM_SDI_SOURCE=1:$vidstd:$(dektec_env_path $sdifile) \
+        ffmpeg -y -f dektec -smpte2038 1 -i 9217800001:1 -map 0:d -c copy -frames:d 12 \
+        -flags +bitexact -fflags +bitexact -f mpegts $(target_path $tsfile) || return
+    run $api read $(target_path $tsfile)
 }
 
 # dektec_sdi_loop VIDSTD STANDARD FRAMES ARGS... sends ARGS' output in the sdi standard
