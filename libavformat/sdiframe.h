@@ -105,6 +105,16 @@ int ff_sdi_unpacker_add_audio_stream(SdiUnpacker *unpacker, AVFormatContext *s,
                                      int nb_channels);
 
 /**
+ * Add an ST 2038 stream to s: the ancillary packets of each frame, but its audio and
+ * payload ID, one packet of the stream per line that has any, with the timestamp of the
+ * frame's image, as SMPTE ST 2038 carries them in MPEG-TS. The packets of every link go
+ * into the one stream. Call it before the first frame.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_unpacker_add_anc_stream(SdiUnpacker *unpacker, AVFormatContext *s);
+
+/**
  * Take apart the frame the view describes: its image goes into pkt, with frame_number
  * as its timestamp, and its audio waits for ff_sdi_unpacker_audio(). The view may point
  * elsewhere once this returns. A wrapped frame takes its colour properties and sample
@@ -141,6 +151,15 @@ int ff_sdi_unpacker_nb_channels(const SdiUnpacker *unpacker);
  *         went out already; or a negative error code
  */
 int ff_sdi_unpacker_audio(SdiUnpacker *unpacker, AVPacket *pkt);
+
+/**
+ * Put the next line of ancillary packets of the frame parsed last into pkt, for the
+ * ST 2038 stream. A packet whose checksum was wrong goes with a right one, which is
+ * logged once.
+ * @return 1 with a packet, 0 without: there is no ST 2038 stream, or the frame's lines
+ *         went out already; or a negative error code
+ */
+int ff_sdi_unpacker_anc(SdiUnpacker *unpacker, AVPacket *pkt);
 
 /* ---- Putting frames together ---- */
 
@@ -186,8 +205,23 @@ size_t ff_sdi_packer_frame_size(const SdiPacker *packer);
 void ff_sdi_packer_count_places(SdiPacker *packer);
 
 /**
- * Hand the packer a packet of the video or the audio stream; one of another stream is
- * left out.
+ * Take the ancillary packets of the smpte_2038 stream of s, if it has one, into the
+ * frames; s with more than one is refused. Each frame takes the packets with its
+ * image's timestamp, which it waits for until the next image or later packets come.
+ * Each goes in the HANC when its horizontal offset lies past the active part, else in
+ * the VANC, in the luma or chroma stream by its flag, in the order of the lines and
+ * offsets; in 3G level B on the link of its line, in 2160p the VANC's on the first link
+ * with room, the HANC's on the first. Left out, each kind logged once: the payload ID,
+ * which the packer writes from the video's colour; audio, which comes from the audio
+ * stream; VANC on a line without; VANC that fits in no link; and packets the builder
+ * refuses, the frame then going without them. Call it before the first packet.
+ * @return 0, or a negative error code
+ */
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s);
+
+/**
+ * Hand the packer a packet of the video, the audio or the ST 2038 stream; one of
+ * another stream is left out.
  *
  * @return 0, or a negative error code
  */

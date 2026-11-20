@@ -44,6 +44,11 @@
 /* The most places of an audio cadence: ten pictures of 3G level B at 59.94 Hz. */
 #define MAX_CADENCE 10
 
+/* The most ancillary packets of a frame, and their words, that go into or come out of
+ * an ST 2038 stream; more are left out. */
+#define MAX_ANC_PACKETS 4096
+#define MAX_ANC_WORDS (MAX_ANC_PACKETS * 64)
+
 /*
  * Start the worker pool that the threads option asks for. Sets *pool to NULL when the
  * option asks for one thread, and *num_threads to the threads a frame is divided over,
@@ -288,6 +293,150 @@ static void colour_of(const struct SdiInfo *info, const DtSdiVideoSignalling *s,
     }
 }
 
+/* ======================== SMPTE ST 2038 ======================== */
+
+/*
+ * An FFmpeg packet of an ST 2038 stream is the payload of one ANC data PES packet: the
+ * ancillary packets of one line, each as six 0 bits, c_not_y_channel_flag (1),
+ * line_number (11), horizontal_offset (12), then the DID, the SDID or DBN, the data
+ * count, the user data words and the checksum, 10 bits each as SDI carries them, and 1
+ * bits up to a byte; 0xFF bytes may follow (SMPTE ST 2038:2021, 4.2).
+ */
+
+/* An 8-bit value with its even parity in bit 8 and the inverse in bit 9. */
+static unsigned with_parity(unsigned value)
+{
+    unsigned parity = PARITY_TABLE256[value & 0xFF];
+
+    return (value & 0xFF) | parity << 8 | (parity ^ 1) << 9;
+}
+
+/* The checksum word of a packet: the sum of bits 0 to 8 of its DID to its last user
+ * data word, with bit 9 the inverse of bit 8. */
+static unsigned anc_checksum(unsigned did, unsigned sdid, unsigned dc,
+                             const uint16_t *words, int nb_words)
+{
+    unsigned sum = (did & 0x1FF) + (sdid & 0x1FF) + (dc & 0x1FF);
+
+    for (int i = 0; i < nb_words; i++)
+        sum += words[i] & 0x1FF;
+    sum &= 0x1FF;
+    return sum | ((~sum & 0x100) << 1);
+}
+
+/* Write the n lower bits of value at bit *pos of buf, which is zeroed. */
+static void put_anc_bits(uint8_t *buf, size_t *pos, unsigned value, int n)
+{
+    for (int i = n - 1; i >= 0; i--, (*pos)++) {
+        if (value >> i & 1)
+            buf[*pos >> 3] |= 0x80 >> (*pos & 7);
+    }
+}
+
+/* Read n bits at bit *pos of buf, which holds size bits. Returns -1 past the end. */
+static int get_anc_bits(const uint8_t *buf, size_t size, size_t *pos, int n)
+{
+    unsigned value = 0;
+
+    if (*pos + n > size)
+        return -1;
+    for (int i = 0; i < n; i++, (*pos)++)
+        value = value << 1 | (buf[*pos >> 3] >> (7 - (*pos & 7)) & 1);
+    return (int)value;
+}
+
+/* The bytes an ancillary packet of nb_words user data words takes in ST 2038. */
+static size_t anc_2038_size(int nb_words)
+{
+    return (30 + 10 * ((size_t)nb_words + 4) + 7) / 8;
+}
+
+/* Write the n packets, all of one line, into pkt as one packet of an ST 2038 stream. */
+static int anc_to_2038(const DtSdiAncPacket *packets, int n, AVPacket *pkt)
+{
+    size_t size = 0, pos = 0;
+    int ret;
+
+    for (int i = 0; i < n; i++)
+        size += anc_2038_size(packets[i].NumWords);
+    ret = av_new_packet(pkt, (int)size);
+    if (ret < 0)
+        return ret;
+    memset(pkt->data, 0, size);
+    for (int i = 0; i < n; i++) {
+        const DtSdiAncPacket *a = &packets[i];
+        unsigned did = with_parity(a->Did), sdid = with_parity(a->SdidOrDbn);
+        unsigned dc = with_parity((unsigned)a->NumWords);
+
+        put_anc_bits(pkt->data, &pos, 0, 6);
+        put_anc_bits(pkt->data, &pos, a->OnChroma, 1);
+        put_anc_bits(pkt->data, &pos, (unsigned)FFMIN(a->Line, 0x7FF), 11);
+        put_anc_bits(pkt->data, &pos, (unsigned)FFMIN(a->HorizontalOffset, 0xFFF), 12);
+        put_anc_bits(pkt->data, &pos, did, 10);
+        put_anc_bits(pkt->data, &pos, sdid, 10);
+        put_anc_bits(pkt->data, &pos, dc, 10);
+        for (int w = 0; w < a->NumWords; w++)
+            put_anc_bits(pkt->data, &pos, a->Words[w] & 0x3FF, 10);
+        put_anc_bits(pkt->data, &pos, anc_checksum(did, sdid, dc, a->Words, a->NumWords),
+                     10);
+        while (pos & 7)
+            put_anc_bits(pkt->data, &pos, 1, 1);
+    }
+    return 0;
+}
+
+/*
+ * Read the ancillary packets of one packet of an ST 2038 stream into packets, from
+ * *nb_packets on, with their words in words from *nb_words on. Stops at stuffing, at a
+ * packet cut short, or when the room is full. Returns 1 when something was left out.
+ */
+static int anc_from_2038(const AVPacket *pkt, DtSdiAncPacket *packets, int *nb_packets,
+                         uint16_t *words, int *nb_words)
+{
+    size_t size = (size_t)pkt->size * 8, pos = 0;
+
+    while (pos + 60 <= size) {
+        DtSdiAncPacket *a = &packets[*nb_packets];
+        int c, line, offset, did, sdid, dc, n;
+
+        if (get_anc_bits(pkt->data, size, &pos, 6) != 0)
+            return 0;   // stuffing
+        c = get_anc_bits(pkt->data, size, &pos, 1);
+        line = get_anc_bits(pkt->data, size, &pos, 11);
+        offset = get_anc_bits(pkt->data, size, &pos, 12);
+        did = get_anc_bits(pkt->data, size, &pos, 10);
+        sdid = get_anc_bits(pkt->data, size, &pos, 10);
+        dc = get_anc_bits(pkt->data, size, &pos, 10);
+        if (dc < 0)
+            return 1;
+        n = dc & 0xFF;
+        if (pos + 10 * ((size_t)n + 1) > size)
+            return 1;
+        if (*nb_packets >= MAX_ANC_PACKETS || *nb_words + n > MAX_ANC_WORDS)
+            return 1;
+        memset(a, 0, sizeof(*a));
+        a->Line = line;
+        a->OnChroma = c;
+        a->HorizontalOffset = offset;
+        a->Did = (uint16_t)(did & 0xFF);
+        a->SdidOrDbn = (uint16_t)(sdid & 0xFF);
+        a->NumWords = n;
+        a->Words = words + *nb_words;
+        for (int w = 0; w < n; w++)
+            words[(*nb_words)++] = (uint16_t)get_anc_bits(pkt->data, size, &pos, 10);
+        get_anc_bits(pkt->data, size, &pos, 10);  // the checksum, which the output makes
+        pos = (pos + 7) & ~(size_t)7;
+        (*nb_packets)++;
+    }
+    return 0;
+}
+
+/* Whether a DID is one of embedded audio's, data or control, in HD or SD. */
+static int is_audio_did(int did)
+{
+    return (did >= 0xE0 && did <= 0xE7) || (did >= 0xEC && did <= 0xEF) || did >= 0xF8;
+}
+
 /* ======================== Taking frames apart ======================== */
 
 struct SdiUnpacker {
@@ -330,6 +479,15 @@ struct SdiUnpacker {
     AVStream *video_stream;     ///< the video stream
     int stream_colour_set;      ///< whether its colour is set, from the Vpid or a frame
     int logged_color_vanc;      ///< whether a frame with a Color VANC packet was logged
+
+    AVStream *anc_stream;       ///< the ST 2038 stream, or NULL
+    DtSdiAncPacket *anc_packets; ///< the ancillary packets of the frame parsed last
+    uint16_t *anc_words;        ///< and their words
+    DtSdiAncData anc;           ///< the parser's list of them
+    int anc_next;               ///< the first of them not yet gone out
+    int64_t anc_pts;            ///< the timestamp of that frame's image
+    int warned_anc_lost;        ///< whether packets that did not fit were logged
+    int warned_anc_checksum;    ///< whether a packet with a wrong checksum was logged
 };
 
 static void free_frame(void *opaque, uint8_t *data)
@@ -433,6 +591,8 @@ void ff_sdi_unpacker_free(SdiUnpacker **unpacker)
     DtSdiView_Freep(&u->view);
     av_buffer_pool_uninit(&u->image_pool);
     av_freep(&u->audio_buf);
+    av_freep(&u->anc_packets);
+    av_freep(&u->anc_words);
     av_freep(unpacker);
 }
 
@@ -616,6 +776,87 @@ int ff_sdi_unpacker_add_audio_stream(SdiUnpacker *unpacker, AVFormatContext *s,
     return 0;
 }
 
+int ff_sdi_unpacker_add_anc_stream(SdiUnpacker *unpacker, AVFormatContext *s)
+{
+    AVStream *st;
+
+    unpacker->anc_packets = av_calloc(MAX_ANC_PACKETS, sizeof(*unpacker->anc_packets));
+    unpacker->anc_words = av_calloc(MAX_ANC_WORDS, sizeof(*unpacker->anc_words));
+    if (!unpacker->anc_packets || !unpacker->anc_words)
+        return AVERROR(ENOMEM);
+    st = avformat_new_stream(s, NULL);
+    if (!st)
+        return AVERROR(ENOMEM);
+    st->id = 2;
+    st->codecpar->codec_type = AVMEDIA_TYPE_DATA;
+    st->codecpar->codec_id = AV_CODEC_ID_SMPTE_2038;
+    // Its packets go with the images, and count as they do
+    avpriv_set_pts_info(st, 64, unpacker->frame_rate.den, unpacker->frame_rate.num);
+    unpacker->anc_stream = st;
+    return 0;
+}
+
+/* Point the parser's list of ancillary packets at the unpacker's room, or return NULL
+ * without an ST 2038 stream. */
+static DtSdiAncData *prepare_anc(SdiUnpacker *u)
+{
+    u->anc_next = 0;
+    memset(&u->anc, 0, sizeof(u->anc));
+    if (!u->anc_stream)
+        return NULL;
+    u->anc.Packets = u->anc_packets;
+    u->anc.MaxPackets = MAX_ANC_PACKETS;
+    u->anc.Words = u->anc_words;
+    u->anc.MaxWords = MAX_ANC_WORDS;
+    return &u->anc;
+}
+
+/* The parser's result: packets that did not fit are logged once, and the frame counts
+ * as parsed. */
+static DtapiResult anc_result(SdiUnpacker *u, DtapiResult result)
+{
+    if (result == DTAPI_E_BUF_TOO_SMALL && u->anc_stream && u->anc.NumLost > 0) {
+        if (!u->warned_anc_lost)
+            av_log(u->log_ctx, AV_LOG_WARNING, "A frame carries more ancillary packets "
+                   "than the ST 2038 stream takes; the rest are left out\n");
+        u->warned_anc_lost = 1;
+        return DTAPI_OK;
+    }
+    if (result != DTAPI_OK)
+        u->anc.NumPackets = 0;
+    return result;
+}
+
+int ff_sdi_unpacker_anc(SdiUnpacker *unpacker, AVPacket *pkt)
+{
+    SdiUnpacker *u = unpacker;
+    const DtSdiAncPacket *packets = u->anc_packets;
+    int first = u->anc_next, last = first;
+    int ret;
+
+    if (!u->anc_stream || first >= u->anc.NumPackets)
+        return 0;
+    // The parser lists the packets line by line
+    while (last < u->anc.NumPackets && packets[last].Line == packets[first].Line) {
+        if (!packets[last].ChecksumOk && !u->warned_anc_checksum) {
+            av_log(u->log_ctx, AV_LOG_WARNING, "An ancillary packet with DID %02X on line "
+                   "%d has a wrong checksum; it goes on with a right one\n",
+                   packets[last].Did, packets[last].Line);
+            u->warned_anc_checksum = 1;
+        }
+        last++;
+    }
+    u->anc_next = last;
+    ret = anc_to_2038(packets + first, last - first, pkt);
+    if (ret < 0)
+        return ret;
+    pkt->stream_index = u->anc_stream->index;
+    pkt->pts = pkt->dts = u->anc_pts;
+    pkt->duration = 1;
+    pkt->flags |= AV_PKT_FLAG_KEY;
+    return 1;
+}
+
 /* The place of the picture of 3G level B that the view describes, frame_number counting
  * the pictures in from 0: even for field 1 and odd for field 2, as the picture's field
  * says, which the channel set from the line of its payload ID. A picture whose field
@@ -668,7 +909,8 @@ int ff_sdi_unpacker_parse(SdiUnpacker *unpacker, int64_t frame_number, AVPacket 
         image.Format = DT_SDI_PIXFMT_V210;
         image.Planes[0] = pkt->data;
         image.Strides[0] = u->linesize[0];
-        result = DtSdiParser_Parse(u->parser, u->view, &image, &audio, NULL);
+        result = anc_result(u, DtSdiParser_Parse(u->parser, u->view, &image, &audio,
+                                                 prepare_anc(u)));
         if (result != DTAPI_OK) {
             av_log(u->log_ctx, AV_LOG_ERROR, "Could not take the frame apart: %s\n",
                    DtapiResult2Str(result));
@@ -707,7 +949,8 @@ int ff_sdi_unpacker_parse(SdiUnpacker *unpacker, int64_t frame_number, AVPacket 
     }
 
     // PCM on every channel, each into its own part of audio_buf
-    result = DtSdiParser_Parse(u->parser, u->view, &image, &audio, NULL);
+    result = anc_result(u, DtSdiParser_Parse(u->parser, u->view, &image, &audio,
+                                             prepare_anc(u)));
     if (result != DTAPI_OK) {
         av_log(u->log_ctx, AV_LOG_ERROR, "Could not take the frame apart: %s\n",
                DtapiResult2Str(result));
@@ -742,6 +985,7 @@ image_done:
     }
     u->frame_number = frame_number;
     u->cadence_place = audio.FrameNumber;
+    u->anc_pts = frame_number;
     prepare_audio(u);
     return 0;
 }
@@ -781,6 +1025,13 @@ int ff_sdi_unpacker_audio(SdiUnpacker *unpacker, AVPacket *pkt)
 
 /* ======================== Putting frames together ======================== */
 
+/* A packet's place in the order the output puts them in. */
+struct AncOrder {
+    int line;
+    int offset;
+    int index;      ///< in the order they came
+};
+
 struct SdiPacker {
     void *log_ctx;
     const struct SdiInfo *info;
@@ -811,6 +1062,25 @@ struct SdiPacker {
     unsigned warned[5];         ///< per field of the signalling, the values that gave way
                                 ///< to the standard's default and were logged
     int warned_constant_luminance; ///< whether BT.2020 constant luminance was logged
+
+    AVStream *anc_stream;       ///< the ST 2038 stream, or NULL
+    AVPacket *anc_pkt;          ///< a packet of it, taken for the frame being built
+    DtSdiAncPacket *anc_packets; ///< the ancillary packets of that frame
+    uint16_t *anc_words;        ///< and their words
+    DtSdiAncPacket *anc_out;    ///< the packets the builder takes, placed
+    struct AncOrder *anc_order; ///< their order on the lines, while they are placed
+    unsigned warned_anc;        ///< the kinds of left-out packets logged, ANC_LEFT_*
+};
+
+/* The kinds of ancillary packet the output leaves out, each logged once. */
+enum {
+    ANC_LEFT_PAYLOAD_ID = 1 << 0,   ///< the payload ID, which the packer writes
+    ANC_LEFT_AUDIO      = 1 << 1,   ///< audio, which comes from the audio stream
+    ANC_LEFT_NO_VANC    = 1 << 2,   ///< a packet in the VANC of a line that has none
+    ANC_LEFT_NO_ROOM    = 1 << 3,   ///< VANC packets that fit in no link
+    ANC_LEFT_REFUSED    = 1 << 4,   ///< a frame whose packets the builder refused
+    ANC_LEFT_LATE       = 1 << 5,   ///< packets for a frame already built
+    ANC_LEFT_MALFORMED  = 1 << 6,   ///< packets cut short, or more than a frame takes
 };
 
 /* The builder's format of an FFmpeg pixel format it takes as it is, or
@@ -1069,6 +1339,11 @@ void ff_sdi_packer_free(SdiPacker **packer)
     av_freep(&p->audio_buf);
     ff_sdi_pair_free(&p->pair);
     av_packet_free(&p->image_pkt);
+    av_packet_free(&p->anc_pkt);
+    av_freep(&p->anc_packets);
+    av_freep(&p->anc_words);
+    av_freep(&p->anc_out);
+    av_freep(&p->anc_order);
     av_freep(packer);
 }
 
@@ -1095,15 +1370,46 @@ static void next_place(SdiPacker *p)
         p->place = p->place % p->cadence_length + 1;
 }
 
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s)
+{
+    SdiPacker *p = packer;
+    AVStream *anc_stream = NULL;
+
+    for (int i = 0; i < s->nb_streams; i++) {
+        if (s->streams[i]->codecpar->codec_id != AV_CODEC_ID_SMPTE_2038)
+            continue;
+        if (anc_stream) {
+            av_log(p->log_ctx, AV_LOG_ERROR, "SDI takes one smpte_2038 stream, not "
+                   "streams %d and %d\n", anc_stream->index, i);
+            return AVERROR(EINVAL);
+        }
+        anc_stream = s->streams[i];
+    }
+    if (!anc_stream)
+        return 0;
+    p->anc_pkt = av_packet_alloc();
+    p->anc_packets = av_calloc(MAX_ANC_PACKETS, sizeof(*p->anc_packets));
+    p->anc_words = av_calloc(MAX_ANC_WORDS, sizeof(*p->anc_words));
+    p->anc_out = av_calloc(MAX_ANC_PACKETS, sizeof(*p->anc_out));
+    p->anc_order = av_calloc(MAX_ANC_PACKETS, sizeof(*p->anc_order));
+    if (!p->anc_pkt || !p->anc_packets || !p->anc_words || !p->anc_out || !p->anc_order)
+        return AVERROR(ENOMEM);
+    p->anc_stream = anc_stream;
+    return ff_sdi_pair_expect_data(p->pair);
+}
+
 int ff_sdi_packer_add(SdiPacker *packer, const AVPacket *pkt)
 {
     AVStream *video = packer->video_stream;
     AVStream *audio = packer->audio_stream;
+    AVStream *anc = packer->anc_stream;
 
     if (pkt->stream_index == video->index)
         return ff_sdi_pair_add_video(packer->pair, pkt, video->time_base);
     if (audio && pkt->stream_index == audio->index)
         return ff_sdi_pair_add_audio(packer->pair, pkt, audio->time_base);
+    if (anc && pkt->stream_index == anc->index)
+        return ff_sdi_pair_add_data(packer->pair, pkt, anc->time_base);
     return 0;
 }
 
@@ -1162,11 +1468,136 @@ static void convert_audio(SdiPacker *p, DtSdiAudio *audio, int nb_samples)
     }
 }
 
+/* Log once that packets of kind are left out, as reason says. */
+static void anc_left_out(SdiPacker *p, unsigned kind, const char *reason)
+{
+    if (p->warned_anc & kind)
+        return;
+    p->warned_anc |= kind;
+    av_log(p->log_ctx, AV_LOG_WARNING, "Ancillary packets of the ST 2038 stream are left "
+           "out: %s\n", reason);
+}
+
+/* Whether line, numbered from 1, is a line of the vertical blanking, outside the
+ * picture's lines. */
+static int is_vanc_line(const struct SdiInfo *info, int line)
+{
+    if (line < 1 || line > info->nr_sdi_lines)
+        return 0;
+    if (line >= info->vid_start_line_field1 && line <= info->vid_end_line_field1)
+        return 0;
+    return info->vid_start_line_field2 <= 0 || line < info->vid_start_line_field2 ||
+           line > info->vid_end_line_field2;
+}
+
+/* Orders packets by line, then by place on it, then as they came. */
+static int compare_anc(const void *a, const void *b)
+{
+    const struct AncOrder *x = a, *y = b;
+
+    if (x->line != y->line)
+        return x->line < y->line ? -1 : 1;
+    if (x->offset != y->offset)
+        return x->offset < y->offset ? -1 : 1;
+    return (x->index > y->index) - (x->index < y->index);
+}
+
+/*
+ * Take the ST 2038 packets of the frame just taken and make them the builder's packets
+ * in anc, in the order of their lines and places: in the HANC when the place is past
+ * the active part, else in the VANC; in the luma or chroma stream by their flag; in 3G
+ * level B on the link of their line; in 2160p the VANC's on the first link where they
+ * fit, the HANC's on the first. Left out, and logged once: the payload ID, audio, VANC
+ * on a line that has none, and VANC that fits in no link.
+ */
+static void take_anc(SdiPacker *p, DtSdiAncData *anc)
+{
+    const struct SdiInfo *info = p->info;
+    const int sd = is_sd(info);
+    const int links = info->picture_height == 2160 ? 4 : 1;
+    const int level_b = av_sdi_is_level_b(info);
+    // The words of the active part in a stream, which the VANC has room for; in 2160p
+    // each link carries a picture of half the width
+    const int active = sd ? 2 * info->picture_width
+                          : info->picture_width / (links > 1 ? 2 : 1);
+    const DtSdiAncPacket *in = p->anc_packets;
+    int nb = 0, nb_words = 0, out = 0, field = 0;
+    int used[4][2] = { { 0 } };
+    int used_line = 0;
+
+    memset(anc, 0, sizeof(*anc));
+    while (ff_sdi_pair_take_data(p->pair, p->anc_pkt) > 0) {
+        if (anc_from_2038(p->anc_pkt, p->anc_packets, &nb, p->anc_words, &nb_words))
+            anc_left_out(p, ANC_LEFT_MALFORMED, "a packet is cut short, or a frame has "
+                         "more than the output takes");
+        av_packet_unref(p->anc_pkt);
+    }
+    if (ff_sdi_pair_data_late(p->pair) > 0)
+        anc_left_out(p, ANC_LEFT_LATE, "they came after their frame was built");
+    if (nb == 0)
+        return;
+    if (level_b)
+        DtSdiView_GetLevelBField(p->view, &field);
+
+    for (int i = 0; i < nb; i++)
+        p->anc_order[i] = (struct AncOrder){ in[i].Line, in[i].HorizontalOffset, i };
+    qsort(p->anc_order, nb, sizeof(*p->anc_order), compare_anc);
+
+    for (int k = 0; k < nb; k++) {
+        DtSdiAncPacket a = in[p->anc_order[k].index];
+        int chroma = !sd && a.OnChroma;
+
+        if (a.Did == 0x41 && a.SdidOrDbn == 0x01) {
+            anc_left_out(p, ANC_LEFT_PAYLOAD_ID, "the payload ID, which the output writes "
+                         "from the video's colour");
+            continue;
+        }
+        if (is_audio_did(a.Did)) {
+            anc_left_out(p, ANC_LEFT_AUDIO, "audio, which comes from the audio stream");
+            continue;
+        }
+        a.InHanc = a.HorizontalOffset >= active;
+        a.OnChroma = chroma;
+        if (!a.InHanc && !is_vanc_line(info, a.Line)) {
+            anc_left_out(p, ANC_LEFT_NO_VANC, "in the vertical blanking of a line that has "
+                         "none");
+            continue;
+        }
+        if (level_b) {
+            // CDTAPI's rule: the line decides the link of a picture of level B
+            a.VirtualInterface = (a.Line % 2 != 0) == (field == 2) ? 1 : 2;
+        } else if (!a.InHanc) {
+            // The VANC fills the links as one space, the first link first
+            int size = 7 + a.NumWords, link = 0;
+
+            if (a.Line != used_line) {
+                memset(used, 0, sizeof(used));
+                used_line = a.Line;
+            }
+            while (link < links && used[link][chroma] + size > active)
+                link++;
+            if (link == links) {
+                anc_left_out(p, ANC_LEFT_NO_ROOM, "the vertical blanking of a line has no "
+                             "more room");
+                continue;
+            }
+            used[link][chroma] += size;
+            a.VirtualInterface = links > 1 ? link + 1 : 0;
+        } else {
+            a.VirtualInterface = 0;
+        }
+        p->anc_out[out++] = a;
+    }
+    anc->Packets = p->anc_out;
+    anc->NumPackets = out;
+}
+
 int ff_sdi_packer_build(SdiPacker *packer)
 {
     SdiPacker *p = packer;
     DtSdiImage image = { 0 };
     DtSdiAudio audio = { 0 };
+    DtSdiAncData anc = { 0 };
     const AVFrame *frame;
     DtapiResult result;
     int nb_samples;
@@ -1177,6 +1608,9 @@ int ff_sdi_packer_build(SdiPacker *packer)
     ret = ff_sdi_pair_take(p->pair, p->image_pkt, p->audio_in, nb_samples);
     if (ret < 0)
         return ret;
+
+    if (p->anc_stream)
+        take_anc(p, &anc);
 
     image.Fields = DT_SDI_FIELDS_WOVEN;
     if (p->v210) {
@@ -1221,7 +1655,20 @@ int ff_sdi_packer_build(SdiPacker *packer)
             audio.FrameNumber = p->place;
         }
         result = DtSdiBuilder_Build(p->builder, p->view, &image,
-                                    p->audio_stream ? &audio : NULL, NULL);
+                                    p->audio_stream ? &audio : NULL,
+                                    anc.NumPackets > 0 ? &anc : NULL);
+        if (result != DTAPI_OK && anc.NumPackets > 0) {
+            // The frame goes without the packets rather than black
+            if (!(p->warned_anc & ANC_LEFT_REFUSED))
+                av_log(p->log_ctx, AV_LOG_WARNING, "The builder refused a frame's "
+                       "ancillary packets (%s); the frame goes without them\n",
+                       DtapiResult2Str(result));
+            p->warned_anc |= ANC_LEFT_REFUSED;
+            if (p->audio_stream)
+                convert_audio(p, &audio, nb_samples);
+            result = DtSdiBuilder_Build(p->builder, p->view, &image,
+                                        p->audio_stream ? &audio : NULL, NULL);
+        }
         if (result != DTAPI_OK) {
             av_log(p->log_ctx, AV_LOG_ERROR, "Could not build the frame: %s\n",
                    DtapiResult2Str(result));

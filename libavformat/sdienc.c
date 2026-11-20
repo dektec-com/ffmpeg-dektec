@@ -350,6 +350,9 @@ static int sdi_init(AVFormatContext *s)
                               sdi->option_audio_nr_ch);
     if (ret < 0)
         return ret;
+    ret = ff_sdi_packer_find_anc_stream(sdi->packer, s);
+    if (ret < 0)
+        return ret;
     ff_sdi_packer_count_places(sdi->packer);
     raw_size = ff_sdi_packer_frame_size(sdi->packer);
     sdi->frame_size = (raw_size + 7) & ~7; // align to 8-byte

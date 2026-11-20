@@ -3535,6 +3535,21 @@ in 720p all of them, and from 1080 lines up BT.601 and 4:3. A @code{v210} stream
 has only the stream's colour, which @command{ffmpeg} takes from the first frame
 it encodes.
 
+A data stream of @code{smpte_2038}, as the @code{sdi} demuxer and the
+@code{dektec} input give it with their @option{smpte2038} option or the
+@code{mpegts} demuxer reads it, puts its ancillary packets into the frames:
+each frame those with its image's timestamp, which it waits for until the next
+image comes. A packet goes on its line, in the horizontal blanking when its
+horizontal offset lies past the active part and else in the vertical blanking,
+in the luma or chroma stream its flag says, the packets of a line in the order
+of their offsets and packed one after the other from the start of the
+blanking, as SMPTE ST 291-1 requires. In 3G level B a packet goes on the link
+of its line; in 2160p the vertical blanking fills the first link first and the
+next when it is full, as SMPTE ST 425-5 maps it. The payload ID and audio
+packets are left out, as the video's colour and the audio stream make them,
+and so are packets in the vertical blanking of an active line and packets that
+do not fit; each is logged once. More than one such stream is refused.
+
 The audio stream is @code{pcm_s24le} or @code{pcm_s32le} at 48 kHz, and is
 embedded in the horizontal ancillary data: up to 16 channels, in groups of
 four. The channels of a group that the stream does not fill carry silence

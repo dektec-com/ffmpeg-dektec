@@ -495,7 +495,9 @@ audio stream in @code{pcm_s24le} in as many channels as the frames carry, up to
 16; the video counts in frames and the audio in samples at 48 kHz. Each
 frame's colour properties and sample aspect ratio come from its payload ID, as
 the @code{sdi} demuxer gives them, and the video stream's from the payload ID
-the card detected when the input opened.
+the card detected when the input opened. With the @option{smpte2038} option
+the input also gives the frames' ancillary data as a data stream of
+@code{smpte_2038}, as the @code{sdi} demuxer gives it.
 
 On a port that receives 3G level B, the card holds each of the two pictures of
 an interface frame as a frame of its own, and the input gives each picture as
@@ -600,6 +602,11 @@ On an SDI port, give the video as @code{v210} packets rather than
 @code{wrapped_avframe} frames, so that it can be recorded into MOV or MXF
 without a conversion. Default is disabled.
 
+@item smpte2038 @var{bool}
+On an SDI port, give the ancillary data, but the audio and the payload ID, as a
+data stream of @code{smpte_2038}, one packet per line, as SMPTE ST 2038 carries
+it in MPEG-TS. Default is disabled.
+
 @item signal_timeout
 Set how long to wait for a signal on an SDI port before giving up. Default is
 5 seconds; a negative value, such as -1, waits without a limit.
@@ -672,6 +679,14 @@ Record ten seconds of an SDI stream into MOV as @code{v210}, without a
 conversion:
 @example
 ffmpeg -v210 1 -f dektec -i 217800024:1 -t 10 -c copy out.mov
+@end example
+
+@item
+Record an SDI stream into MPEG-TS in H.264 and AAC, with its ancillary data,
+such as SCTE-104 messages, as SMPTE ST 2038:
+@example
+ffmpeg -smpte2038 1 -f dektec -i 217800024:1 -map 0 -c:v libx264 -c:a aac \
+    -c:d copy out.ts
 @end example
 
 @item

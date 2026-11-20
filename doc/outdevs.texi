@@ -298,7 +298,14 @@ stream in @code{pcm_s24le}, @code{pcm_s24be} or @code{pcm_s32le} at 48 kHz, of
 up to 16 channels, each image with the audio of its time. An SDI file can be
 sent as it is, with @code{-c copy}. Each frame's payload ID says what its video
 is, HLG or PQ and BT.2020 among it, from the frame's colour properties as the
-@code{sdi} muxer has it.
+@code{sdi} muxer has it. A data stream of @code{smpte_2038} puts its ancillary
+packets into the frames, as the @code{sdi} muxer does; so an SDI input's
+ancillary data goes out with the video, through filters too, with the
+@code{dektec} input's @option{smpte2038} option:
+@example
+ffmpeg -smpte2038 1 -f dektec -i 217800024:1 -map 0 -vf hflip -c:v wrapped_avframe \
+    -c:a copy -c:d copy -f dektec 217800024:5
+@end example
 
 In 3G level B, chosen with @samp{3GB} in @option{sdi_standard}, the output
 builds each image of the video stream as one picture in room the card lends,
