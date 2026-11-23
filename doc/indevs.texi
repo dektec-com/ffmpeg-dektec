@@ -485,7 +485,9 @@ configure with @code{--enable-libcdtapi}; configure finds it through
 closed DTAPI.
 
 DekTec devices are identified by their serial number and port number
-(e.g. 2178000409:5). If no port is specified, port 1 is used.
+(e.g. 2178000409:5). If no port is specified, port 1 is used. Use the
+@code{-sources} option of ffmpeg to list the ports that can receive, as in
+@code{ffmpeg -sources dektec}.
 
 On an SDI port the input takes each frame apart where the card wrote it, with
 CDTAPI's SDI parser, without a copy. It gives what the @code{sdi} demuxer gives:

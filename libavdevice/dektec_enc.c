@@ -1355,16 +1355,15 @@ static int avfifo_write_trailer(AVFormatContext *s)
 static int ff_dektec_write_header(AVFormatContext *s)
 {
     DekTecMuxContext* context = (DekTecMuxContext*)s->priv_data;
-    char* colon = NULL;
     unsigned int result = 0;
     int ret = 0;
     int n_hw_funcs = 0;
     DtHwFuncDesc *hw_funcs = NULL;
     int valid_serial_number = 0;
 
-    colon = strchr(s->url, ':');
-    context->serial_number = strtoll(s->url, &colon, 10);
-    context->port = strtol(colon + 1, NULL, 10);
+    ret = ff_dektec_parse_device(s, s->url, &context->serial_number, &context->port);
+    if (ret < 0)
+        return ret;
 
     ret = ff_get_hw_funcs(&hw_funcs, &n_hw_funcs);
     if (ret < 0) {
@@ -1387,6 +1386,7 @@ static int ff_dektec_write_header(AVFormatContext *s)
             break;
         }
     }
+    av_freep(&hw_funcs);
     if (!valid_serial_number) {
         av_log(s, AV_LOG_ERROR,
                "Unsupported device with serial number %" PRId64 "\n",
@@ -1423,7 +1423,7 @@ static int ff_dektec_write_trailer(AVFormatContext *s)
 
 static int ff_dektec_list_output_devices(AVFormatContext *s, struct AVDeviceInfoList *device_list)
 {
-    return ff_dektec_list_devices(device_list);
+    return ff_dektec_list_devices(device_list, 1);
 }
 
 static const AVClass dektec_muxer_class = {
