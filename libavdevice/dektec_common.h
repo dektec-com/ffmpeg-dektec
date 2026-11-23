@@ -28,6 +28,8 @@
 #ifndef AVDEVICE_DEKTEC_COMMON_H
 #define AVDEVICE_DEKTEC_COMMON_H
 
+#include <stdint.h>
+
 #include "avdevice.h"
 
 struct DtHwFuncDesc;
@@ -43,7 +45,13 @@ enum SdiFormat;
 #define FF_DEKTEC_AUTO_THREADS 4
 
 int ff_get_hw_funcs(struct DtHwFuncDesc **hw_funcs, int *count);
-int ff_dektec_list_devices(struct AVDeviceInfoList *device_list);
+/* The ports that can receive, or with output those that can send, for -sources and
+ * -sinks; none, and 0, without cards. */
+int ff_dektec_list_devices(struct AVDeviceInfoList *device_list, int output);
+
+/* The serial number and port of a device's URL, <serial>[:<port>]; the port is 1 when it
+ * is left out. Logs and gives AVERROR(EINVAL) for anything else. */
+int ff_dektec_parse_device(void *ctx, const char *url, int64_t *serial, int *port);
 
 int ff_dektec_get_linkstd(enum SdiFormat sdi_fmt);
 

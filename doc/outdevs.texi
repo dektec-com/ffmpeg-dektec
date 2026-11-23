@@ -284,7 +284,9 @@ configure with @code{--enable-libcdtapi}; configure finds it through
 closed DTAPI.
 
 DekTec devices are identified by their serial number and port number
-(e.g. 2178000409:5). If no port is specified, port 1 is used.
+(e.g. 2178000409:5). If no port is specified, port 1 is used. Use the
+@code{-sinks} option of ffmpeg to list the ports that can send, as in
+@code{ffmpeg -sinks dektec}.
 
 On an SDI port the output builds each frame with CDTAPI's SDI builder in room
 the card lends in its transmit buffer, without a copy, and without the line

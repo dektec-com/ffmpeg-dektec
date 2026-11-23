@@ -25,6 +25,10 @@
  * @author Jeroen Steendam
  */
 
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+
 #include "dektec_common.h"
 #include "libavformat/network.h"
 #include "libavformat/sdicommon.h"
@@ -36,51 +40,108 @@
 #include "cdtapi.h"
 #include "cdtapi_avfifo.h"
 
+/*
+ * Every port of every card, in *hw_funcs, which the caller frees, and their number in
+ * *count. A system without cards, or without the driver, has none and gives 0 with
+ * *hw_funcs NULL and *count 0. A card that comes between two scans is scanned again.
+ */
 int ff_get_hw_funcs(DtHwFuncDesc **hw_funcs, int *count)
 {
-    int n_elements_out = 0;
-    unsigned int result = 0;
-    result = DtapiHwFuncScan(*count, &n_elements_out, *hw_funcs); 
-    if (result != DTAPI_E_BUF_TOO_SMALL) 
-        return -1; 
-    *hw_funcs = av_mallocz(sizeof(DtHwFuncDesc) * n_elements_out); 
-    *count = n_elements_out; 
-    result = DtapiHwFuncScan(*count, &n_elements_out, *hw_funcs); 
-    if (result != DTAPI_OK) 
-        return -1;
-    return 1;
+    int n = 0;
+    DtapiResult result;
+
+    *hw_funcs = NULL;
+    *count = 0;
+    result = DtapiHwFuncScan(0, &n, NULL);
+    while (result == DTAPI_E_BUF_TOO_SMALL) {
+        DtHwFuncDesc *funcs = av_realloc_array(*hw_funcs, n, sizeof(*funcs));
+        if (!funcs) {
+            av_freep(hw_funcs);
+            return AVERROR(ENOMEM);
+        }
+        *hw_funcs = funcs;
+        *count = n;
+        result = DtapiHwFuncScan(*count, &n, *hw_funcs);
+    }
+    if (result != DTAPI_OK) {
+        av_freep(hw_funcs);
+        *count = 0;
+        return AVERROR_EXTERNAL;
+    }
+    /* Fewer ports than room leaves zero entries after them. */
+    *count = n;
+    return 0;
 }
 
-int ff_dektec_list_devices(struct AVDeviceInfoList *device_list)
+int ff_dektec_parse_device(void *ctx, const char *url, int64_t *serial, int *port)
 {
-    int ret = 0;
+    const char *p = url;
+    char *end;
+    long long sn;
+    long pt = 1;
+
+    errno = 0;
+    sn = strtoll(p, &end, 10);
+    if (end == p || sn <= 0 || errno)
+        goto invalid;
+    if (*end == ':') {
+        p = end + 1;
+        pt = strtol(p, &end, 10);
+        if (end == p || pt < 1 || pt > INT_MAX || errno)
+            goto invalid;
+    }
+    if (*end)
+        goto invalid;
+    *serial = sn;
+    *port = pt;
+    return 0;
+
+invalid:
+    av_log(ctx, AV_LOG_ERROR,
+           "Invalid device '%s': give <serial>[:<port>], such as 2178000409:5\n", url);
+    return AVERROR(EINVAL);
+}
+
+int ff_dektec_list_devices(struct AVDeviceInfoList *device_list, int output)
+{
+    int ret;
     int n_hw_funcs = 0;
     DtHwFuncDesc *hw_funcs = NULL;
-    AVDeviceInfo *new_device = NULL;
 
     ret = ff_get_hw_funcs(&hw_funcs, &n_hw_funcs);
     if (ret < 0)
-        return -1;
+        return ret;
 
     for (int i = 0; i < n_hw_funcs; i++) {
-        if (!hw_funcs[i].IsSdi && !hw_funcs[i].IsAvFifo)
+        const DtHwFuncDesc *f = &hw_funcs[i];
+        AVDeviceInfo *new_device;
+
+        /* An SMPTE 2110 port both sends and receives; an SDI port as it can. */
+        if (!f->IsAvFifo && !(f->IsSdi && (output ? f->IsOutput : f->IsInput)))
             continue;
 
-        if (!hw_funcs[i].IsInput && !hw_funcs[i].IsOutput && !hw_funcs[i].IsAvFifo)
-            continue;
-        
-
-        new_device = (AVDeviceInfo *) av_mallocz(sizeof(AVDeviceInfo));
-        new_device->device_name = av_strdup(hw_funcs[i].DeviceName);
-        new_device->device_description = av_strdup(hw_funcs[i].Description);
-        ret = av_dynarray_add_nofree(&device_list->devices, &device_list->nb_devices, new_device);
-        if (ret < 0)
-            return ret;
+        new_device = av_mallocz(sizeof(*new_device));
+        if (!new_device) {
+            ret = AVERROR(ENOMEM);
+            break;
+        }
+        new_device->device_name = av_strdup(f->DeviceName);
+        new_device->device_description = av_strdup(f->Description);
+        if (new_device->device_name && new_device->device_description)
+            ret = av_dynarray_add_nofree(&device_list->devices, &device_list->nb_devices,
+                                         new_device);
+        else
+            ret = AVERROR(ENOMEM);
+        if (ret < 0) {
+            av_freep(&new_device->device_name);
+            av_freep(&new_device->device_description);
+            av_freep(&new_device);
+            break;
+        }
     }
 
     av_freep(&hw_funcs);
-
-    return 1;
+    return ret;
 }
 
 /*
