@@ -193,9 +193,9 @@ if [ -z "$build" ]; then
     build=$src/build/$platform
     [ $shared = no ] || build=$build-shared
 fi
-[ -n "$prefix" ] || prefix=$build/install
 mkdir -p "$build"
 build=$(cd "$build" && pwd)
+[ -n "$prefix" ] || prefix=$build/install
 
 set -- --prefix="$prefix" --enable-libcdtapi "$@"
 # A static CDTAPI names the system libraries it needs in Libs.private, which a shared
