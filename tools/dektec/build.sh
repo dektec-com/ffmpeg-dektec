@@ -37,6 +37,9 @@ Builds FFmpeg with the dektec input and output device and the sdi format.
                   released yet; with --enable-libcdtapi-nmos, its feature nmos too
   --triplet T     vcpkg triplet; x64-linux, or on Windows x64-windows with --crt md
                   and x64-windows-static with --crt mt
+  --sdl2 DIR      on Windows, SDL2 for ffplay, installed under DIR as vcpkg installs it,
+                  <vcpkg>\\installed\\<triplet>; by default the tree of --vcpkg, else of
+                  VCPKG_ROOT or C:\\vcpkg, when it holds SDL2 for the triplet
   --crt md|mt     on Windows, the C runtime: md, the DLL, by default, or mt, the static
                   one; CDTAPI must have been built with the same
   --build DIR     build directory; build/<platform>[-shared] by default
@@ -66,6 +69,7 @@ esac
 cdtapi=
 cdtapi_ref=
 vcpkg=
+sdl2=
 triplet=
 build=
 prefix=
@@ -79,6 +83,7 @@ while [ $# -gt 0 ]; do
     case $1 in
         --cdtapi)  cdtapi=$2; shift 2 ;;
         --vcpkg)   vcpkg=$2; shift 2 ;;
+        --sdl2)    sdl2=$2; shift 2 ;;
         --cdtapi-ref) cdtapi_ref=$2; shift 2 ;;
         --triplet) triplet=$2; shift 2 ;;
         --build)   build=$2; shift 2 ;;
@@ -163,15 +168,15 @@ build_cdtapi_ref() {
 if [ -n "$cdtapi_ref" ] && [ -z "$vcpkg" ]; then
     die "--cdtapi-ref builds CDTAPI into a vcpkg tree; give it with --vcpkg"
 fi
+if [ -z "$triplet" ]; then
+    case $platform-$crt in
+        windows-md) triplet=x64-windows ;;
+        windows-mt) triplet=x64-windows-static ;;
+        *)          triplet=x64-linux ;;
+    esac
+fi
 if [ -n "$vcpkg" ]; then
     [ -n "$cdtapi" ] && die "give --cdtapi or --vcpkg, not both"
-    if [ -z "$triplet" ]; then
-        case $platform-$crt in
-            windows-md) triplet=x64-windows ;;
-            windows-mt) triplet=x64-windows-static ;;
-            *)          triplet=x64-linux ;;
-        esac
-    fi
     [ $platform = linux ] || vcpkg=$(cygpath -u "$vcpkg")
     [ -z "$cdtapi_ref" ] || build_cdtapi_ref "$@"
     cdtapi=$vcpkg/installed/$triplet
@@ -189,6 +194,26 @@ done
 export PKG_CONFIG_PATH="$pcdir${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 echo "CDTAPI $(pkg-config --modversion cdtapi) from $pcdir"
 
+# On Windows configure finds SDL2, without which it leaves out ffplay, only through
+# pkg-config, and nothing installs SDL2 where pkg-config looks; vcpkg does, in its tree.
+if [ $platform = windows ]; then
+    if [ -n "$sdl2" ]; then
+        sdl2=$(cygpath -u "$sdl2")
+        [ -f "$sdl2/lib/pkgconfig/sdl2.pc" ] || die "no lib/pkgconfig/sdl2.pc under $sdl2"
+    else
+        for root in "$vcpkg" "$VCPKG_ROOT" C:/vcpkg; do
+            [ -n "$root" ] || continue
+            root=$(cygpath -u "$root")
+            if [ -f "$root/installed/$triplet/lib/pkgconfig/sdl2.pc" ]; then
+                sdl2=$root/installed/$triplet
+                break
+            fi
+        done
+    fi
+elif [ -n "$sdl2" ]; then
+    die "--sdl2 is for Windows; on Linux configure finds the system's SDL2"
+fi
+
 if [ -z "$build" ]; then
     build=$src/build/$platform
     [ $shared = no ] || build=$build-shared
@@ -196,6 +221,18 @@ fi
 mkdir -p "$build"
 build=$(cd "$build" && pwd)
 [ -n "$prefix" ] || prefix=$build/install
+
+# vcpkg's tree has more than SDL2, such as a zlib that configure would take as well, so
+# configure is shown SDL2 alone, in a copy of its .pc that names the tree.
+if [ -n "$sdl2" ]; then
+    mkdir -p "$build/sdl2"
+    sed "s|^prefix=.*|prefix=$(cygpath -m "$sdl2")|" "$sdl2/lib/pkgconfig/sdl2.pc" \
+        >"$build/sdl2/sdl2.pc"
+    export PKG_CONFIG_PATH="$build/sdl2:$PKG_CONFIG_PATH"
+    echo "SDL2 $(pkg-config --modversion sdl2) from $sdl2, for ffplay"
+elif [ $platform = windows ]; then
+    echo "No SDL2 for $triplet, so no ffplay; install it with vcpkg or give --sdl2"
+fi
 
 set -- --prefix="$prefix" --enable-libcdtapi "$@"
 # A static CDTAPI names the system libraries it needs in Libs.private, which a shared
@@ -235,4 +272,10 @@ if [ $fate = yes ]; then
     fi
     make -k fate-sdi fate-dektec
 fi
-[ $install = no ] || make install
+if [ $install = yes ]; then
+    make install
+    # ffplay takes SDL2's DLL from beside it.
+    if [ -n "$sdl2" ] && [ -f "$sdl2/bin/SDL2.dll" ] && [ -f "$prefix/bin/ffplay.exe" ]; then
+        cp "$sdl2/bin/SDL2.dll" "$prefix/bin/"
+    fi
+fi

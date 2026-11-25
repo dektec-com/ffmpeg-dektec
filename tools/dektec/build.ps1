@@ -6,7 +6,8 @@
 #     tools\dektec\build.ps1 --cdtapi C:\cdtapi --fate '--' --disable-doc
 #
 # Needs Visual Studio 2019 or later with the C++ tools, MSYS2 with make, diffutils and
-# pkgconf (pacman -S make diffutils pkgconf), and nasm on the path.
+# pkgconf (pacman -S make diffutils pkgconf), and nasm on the path. ffplay needs SDL2,
+# which build.sh takes from vcpkg (vcpkg install sdl2:x64-windows) or from --sdl2.
 #
 # This file is part of FFmpeg.
 #
@@ -38,6 +39,9 @@ $Bash = Join-Path $Msys "usr\bin\bash.exe"
 if (-not (Test-Path $Bash)) { Fail "no MSYS2 at $Msys; set MSYS2_ROOT" }
 
 # MSVC's x64 environment, taken from vcvars64.bat unless cl is already on the path.
+# vcvars64.bat points VCPKG_ROOT at the vcpkg that comes with Visual Studio, which
+# installs nothing outside a manifest; build.sh looks for SDL2 in the user's own.
+$UserVcpkg = $env:VCPKG_ROOT
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $VsWhere)) { Fail "no Visual Studio found (vswhere.exe)" }
@@ -50,6 +54,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
             [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2])
         }
     }
+    $env:VCPKG_ROOT = $UserVcpkg
 }
 if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
     # Where NASM's installer puts it, for all users or for one.
