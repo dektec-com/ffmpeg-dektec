@@ -561,6 +561,7 @@ OBJS-$(CONFIG_SCC_MUXER)                 += sccenc.o
 OBJS-$(CONFIG_SCD_DEMUXER)               += scd.o
 OBJS-$(CONFIG_SDI_DEMUXER)               += sdidec.o sdicommon.o sdiframe.o sdipair.o
 OBJS-$(CONFIG_SDI_MUXER)                 += sdienc.o sdicommon.o sdiframe.o sdipair.o
+TESTPROGS-$(CONFIG_SDI_MUXER)            += sdipair
 OBJS-$(CONFIG_SDNS_DEMUXER)              += sdns.o
 OBJS-$(CONFIG_SDP_DEMUXER)               += rtsp.o
 OBJS-$(CONFIG_SDR2_DEMUXER)              += sdr2.o

@@ -3377,8 +3377,12 @@ it encodes.
 A data stream of @code{smpte_2038}, as the @code{sdi} demuxer and the
 @code{dektec} input give it with their @option{smpte2038} option or the
 @code{mpegts} demuxer reads it, puts its ancillary packets into the frames:
-each frame those with its image's timestamp, which it waits for until the next
-image comes. A packet goes on its line, in the horizontal blanking when its
+each frame those with its image's timestamp. As the stream is not interleaved
+with the video, a frame's packets may come after the images of later frames: a
+frame waits for them until packets of a later frame come, and at most until
+eight images wait, its own among them. Packets that come after their frame was built are
+left out, and logged with their count, again every ten seconds at most while
+more come. A packet goes on its line, in the horizontal blanking when its
 horizontal offset lies past the active part and else in the vertical blanking,
 in the luma or chroma stream its flag says, the packets of a line in the order
 of their offsets and packed one after the other from the start of the

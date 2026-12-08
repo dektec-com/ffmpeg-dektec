@@ -485,6 +485,12 @@ FATE_SDI_A-$(call ALLYES, $(SDI_A_DEPS) SDI_DEMUXER WRAPPED_AVFRAME_DECODER \
 FATE_SDI_A-$(call ALLYES, $(SDI_A_DEPS) SDI_DEMUXER MPEGTS_MUXER MPEGTS_DEMUXER \
              FILE_PROTOCOL) += $(FATE_SDI_2038)
 
-FATE_SDI += $(FATE_SDI-yes) $(FATE_SDI_A-yes)
+# The pairing of the images with a data stream that is not interleaved with them, whose
+# packets may come after the images of later frames
+FATE_SDI_PAIR-$(CONFIG_SDI_MUXER) += fate-sdi-pair
+fate-sdi-pair: libavformat/tests/sdipair$(EXESUF)
+fate-sdi-pair: CMD = run libavformat/tests/sdipair$(EXESUF)
+
+FATE_SDI += $(FATE_SDI-yes) $(FATE_SDI_A-yes) $(FATE_SDI_PAIR-yes)
 FATE-$(call ALLYES, SDI_MUXER LAVFI_INDEV TESTSRC_FILTER SETFIELD_FILTER SCALE_FILTER FORMAT_FILTER WRAPPED_AVFRAME_ENCODER MD5_PROTOCOL) += $(FATE_SDI)
 fate-sdi: $(FATE_SDI)

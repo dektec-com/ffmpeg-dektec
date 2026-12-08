@@ -31,6 +31,7 @@
 #include "libavformat/avformat.h"
 #include "libavformat/sdicommon.h"
 #include "libavformat/sdiframe.h"
+#include "libavformat/sdipair.h"
 #include "libavformat/mux.h"
 #include "libavutil/internal.h"
 #include "libavutil/mem.h"
@@ -73,6 +74,7 @@ typedef struct DekTecMuxContext {
     int is_preloading;
     int64_t total_underflows;       // Times the card ran out of frames while sending
     int64_t frames_sent;            // The SDI frames handed to the card
+    int raw_frame_size;             // The bytes of a frame in the FIFO's load
 
     void (*copy)(const AVFrame *src, AvFifo_Frame *dst);
     void (*copy_interlaced)(const AVFrame *src, AvFifo_Frame *field0, AvFifo_Frame *field1);
@@ -184,35 +186,121 @@ static const AVOption options[] = {
 // How long the output waits for room for a frame in the card's buffer, in ms.
 #define LEND_TIMEOUT_MS 2000
 
+// The frames the card keeps in its FIFO, at least, while a frame waits for its ST 2038
+// data; half the FIFO when that is less
+#define DUE_FRAMES 2
+
+// How long a frame waits at most for ST 2038 data that comes after its image, in ms;
+// it waits less when the data comes sooner.
+#define ANC_WAIT_MS 200
+
 /*
- * Build every frame the packer has ready, or with flush set every frame it holds, in
- * room the card lends, and hand it to the card. A frame the builder refuses goes out
- * black: until the room is handed on, the card lends no more.
+ * Start sending once the card's FIFO is filled for three quarters, which the output
+ * fills it before it sends. Called after every frame handed to the card: several may
+ * go at once, when frames that waited for their data are ready together, and a card
+ * that holds takes no frame more than its FIFO has room for.
  */
-static int send_ready_frames(AVFormatContext *s, int flush)
+static int start_when_filled(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int fifo_size, fifo_load;
+    unsigned int result;
+
+    if (!context->is_preloading)
+        return 0;
+    result = DtOutpChannel_GetFifoSize(context->output, &fifo_size);
+    if (result == DTAPI_OK)
+        result = DtOutpChannel_GetFifoLoad(context->output, &fifo_load);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not get fifo load from DtOutpChannel\n");
+        return AVERROR(EIO);
+    }
+    if (fifo_load < (fifo_size * 3) / 4)
+        return 0;
+    result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_SEND);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not set TX control to SEND\n");
+        return AVERROR(EIO);
+    }
+    context->is_preloading = 0;
+    return 0;
+}
+
+/*
+ * Build the next frame the packer holds in room the card lends, and hand it to the
+ * card. A frame the builder refuses goes out black: until the room is handed on, the
+ * card lends no more.
+ */
+static int send_frame(AVFormatContext *s)
 {
     DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
     DtSdiView *view = ff_sdi_packer_view(context->packer);
     unsigned int result;
+
+    result = DtOutpChannel_AcquireFrame(context->output, view, LEND_TIMEOUT_MS);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not take room for a frame from "
+               "DtOutpChannel: %s\n", DtapiResult2Str(result));
+        return AVERROR(EIO);
+    }
+    ff_sdi_packer_build(context->packer);
+    result = DtOutpChannel_CommitFrame(context->output, view);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not hand DtOutpChannel the frame: %s\n",
+               DtapiResult2Str(result));
+        return AVERROR(EIO);
+    }
+    context->frames_sent++;
+    return start_when_filled(s);
+}
+
+/*
+ * Send every frame the packer has ready, or with flush set every frame it holds.
+ */
+static int send_ready_frames(AVFormatContext *s, int flush)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
     int ret;
 
     while ((ret = ff_sdi_packer_ready(context->packer, flush)) > 0) {
-        result = DtOutpChannel_AcquireFrame(context->output, view, LEND_TIMEOUT_MS);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not take room for a frame from "
-                   "DtOutpChannel: %s\n", DtapiResult2Str(result));
-            return AVERROR(EIO);
-        }
-        ff_sdi_packer_build(context->packer);
-        result = DtOutpChannel_CommitFrame(context->output, view);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not hand DtOutpChannel the frame: %s\n",
-                   DtapiResult2Str(result));
-            return AVERROR(EIO);
-        }
-        context->frames_sent++;
+        ret = send_frame(s);
+        if (ret < 0)
+            return ret;
     }
     return ret;
+}
+
+/*
+ * While the card sends, send the frames the packer holds whose audio is there, their
+ * data all come or not, for as long as the FIFO holds less than DUE_FRAMES frames. A
+ * frame waits for ST 2038 data that comes after the images of later frames, which the
+ * data stream may, as it is not interleaved with the video; this is when the card
+ * cannot do without the frame any longer. The frame goes out with what data there is,
+ * and what comes after it is left out. Without a data stream nothing waits for data.
+ */
+static int send_due_frames(AVFormatContext *s, int fifo_size)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int64_t margin = FFMIN((int64_t)DUE_FRAMES * context->raw_frame_size, fifo_size / 2);
+    unsigned int result;
+    int fifo_load;
+    int ret;
+
+    for (;;) {
+        result = DtOutpChannel_GetFifoLoad(context->output, &fifo_load);
+        if (result != DTAPI_OK) {
+            av_log(s, AV_LOG_ERROR, "Could not get fifo load from DtOutpChannel\n");
+            return AVERROR(EIO);
+        }
+        if (fifo_load >= margin)
+            return 0;
+        ret = ff_sdi_packer_ready(context->packer, SDI_PAIR_DATA_DUE);
+        if (ret <= 0)
+            return ret;
+        ret = send_frame(s);
+        if (ret < 0)
+            return ret;
+    }
 }
 
 #if HAVE_INTRINSICS_SSE2
@@ -582,6 +670,9 @@ static int outpchannel_write_header(AVFormatContext *s)
     SdiFormat standard = 0;
     const struct SdiInfo *sdi_info;
     int vid_std;
+    size_t raw_frame_size;
+    AVRational rate;
+    int wait_images;
 
     av_log(s, AV_LOG_INFO, "DekTec write header: %s\n", s->url);
 
@@ -637,6 +728,15 @@ static int outpchannel_write_header(AVFormatContext *s)
     vid_std = av_sdi_vidstd(sdi_info);
     av_log(s, AV_LOG_DEBUG, "vid_std=%d\n", vid_std);
 
+    // The FIFO's load counts frames of 10-bit symbols, as a raw frame has them; without
+    // their size no frame is sent before its data has all come
+    result = DtSdiView_RawFrameSize(vid_std, 10, &raw_frame_size);
+    if (result == DTAPI_OK && raw_frame_size <= INT_MAX)
+        context->raw_frame_size = (int)raw_frame_size;
+    else
+        av_log(s, AV_LOG_WARNING, "Could not get the size of a frame of %s\n",
+               sdi_info->name);
+
     result = DtapiVidStd2IoStd(vid_std, ff_dektec_get_linkstd(standard), &io_standard,
                                &sub_value);
     if (result != DTAPI_OK) {
@@ -682,7 +782,13 @@ static int outpchannel_write_header(AVFormatContext *s)
                               video_stream, audio_stream, -1);
     if (ret < 0)
         return ret;
-    ret = ff_sdi_packer_find_anc_stream(context->packer, s);
+    // A frame waits for ST 2038 data for ANC_WAIT_MS at most, which is behind the images
+    // of that time and its own, and less when the data comes sooner
+    rate = av_sdi_rate(sdi_info->picture_rate);
+    wait_images = (int)FFMIN(av_rescale_rnd(ANC_WAIT_MS, rate.num,
+                                            rate.den * (int64_t)1000, AV_ROUND_UP) + 1,
+                             SDI_PAIR_MAX_IMAGES);
+    ret = ff_sdi_packer_find_anc_stream(context->packer, s, wait_images, 1);
     if (ret < 0)
         return ret;
 
@@ -693,8 +799,6 @@ static int outpchannel_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     DekTecMuxContext* context = (DekTecMuxContext*)s->priv_data;
     int fifo_size = 0;
-    int min_fifo_load = 0;
-    int fifo_load = 0;
     unsigned int result = 0;
     int ret;
 
@@ -703,29 +807,13 @@ static int outpchannel_write_packet(AVFormatContext *s, AVPacket *pkt)
         av_log(s, AV_LOG_ERROR, "Could not write to DtOutpChannel\n");
         return -1;
     }
-    min_fifo_load = (fifo_size * 3) / 4;
 
+    // Sending starts with the frame that fills the FIFO for three quarters
     ret = ff_sdi_packer_add(context->packer, pkt);
     if (ret >= 0)
         ret = send_ready_frames(s, 0);
     if (ret < 0)
         return ret;
-
-    result = DtOutpChannel_GetFifoLoad(context->output, &fifo_load);
-    if (result != DTAPI_OK) {
-        av_log(s, AV_LOG_ERROR, "Could not get fifo load from DtOutpChannel\n");
-        return -1;
-    }
-
-    if (fifo_load >= min_fifo_load && context->is_preloading)
-    {
-        result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_SEND);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not set TX control to SEND\n");
-            return -1;
-        }
-        context->is_preloading = 0;
-    }
 
     // While frames are built in its buffer the channel fills in nothing: a frame that
     // comes too late leaves the card without data, and the receiver loses the signal.
@@ -757,6 +845,13 @@ static int outpchannel_write_packet(AVFormatContext *s, AVPacket *pkt)
             }
             context->is_preloading = 1;
         }
+    }
+
+    // A frame that waits for its data goes when the card needs it
+    if (!context->is_preloading) {
+        ret = send_due_frames(s, fifo_size);
+        if (ret < 0)
+            return ret;
     }
 
     return 1;

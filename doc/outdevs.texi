@@ -300,7 +300,18 @@ up to 16 channels, each image with the audio of its time. An SDI file can be
 sent as it is, with @code{-c copy}. Each frame's payload ID says what its video
 is, HLG or PQ and BT.2020 among it, from the frame's colour properties as the
 @code{sdi} muxer has it. A data stream of @code{smpte_2038} puts its ancillary
-packets into the frames, as the @code{sdi} muxer does; so an SDI input's
+packets into the frames, as the @code{sdi} muxer does. The data stream is not
+interleaved with the video, so a frame's packets may come after the images of
+later frames. A frame does not wait once packets of a later frame have come.
+Without those, as in a stream that carries data now and then, it waits one
+frame longer than the latest that a packet came after its image in the last
+half minute to a minute, or in the last 16 to 32 frames with packets when those
+took longer, and not at all when the packets came before their images. The
+output goes by this once packets of 16 frames have come; until then, and at
+most, a frame waits 200 ms. A frame also goes when the card has less than two
+frames left, or half its buffer when that is less. It then goes with the
+packets there are; a packet that comes after its frame went is left out and
+counted in a warning, and the frames after it wait longer. So an SDI input's
 ancillary data goes out with the video, through filters too, with the
 @code{dektec} input's @option{smpte2038} option:
 @example

@@ -18,6 +18,7 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <limits.h>
 #include <string.h>
 
 #include "libavutil/avutil.h"
@@ -29,9 +30,6 @@
 
 /* The sample rate of SDI's embedded audio. */
 #define SAMPLE_RATE 48000
-
-/* The images that may wait for their audio; with more, the first goes without it. */
-#define MAX_IMAGES_AHEAD 8
 
 /* A gap or an overlap in the audio up to this many samples is jitter in the
  * timestamps: the samples follow on all the same. */
@@ -47,12 +45,23 @@
 /* The most data packets the pairing holds; with more, the oldest is dropped. */
 #define MAX_DATA 4096
 
+/* The frames whose data packets the pairing notes the lag of before it goes by it. */
+#define LAG_FRAMES 16
+
+/* The seconds the pairing notes the data's lag for before it starts afresh, or longer:
+ * until it has noted that of LAG_FRAMES frames, in a stream that seldom has data. It
+ * goes by the most it noted in this time and in the time before. */
+#define LAG_SECONDS 30
+
+/* No lag noted. */
+#define LAG_NONE INT_MIN
+
 struct SdiPair {
     AVRational frame_rate;
     int sample_size;             ///< bytes per sample, every channel; 0 without audio
 
-    AVPacket *images[MAX_IMAGES_AHEAD + 1]; ///< the images waiting, oldest first
-    int64_t image_frames[MAX_IMAGES_AHEAD + 1]; ///< the frame number of each
+    AVPacket *images[SDI_PAIR_MAX_IMAGES + 1]; ///< the images waiting, oldest first
+    int64_t image_frames[SDI_PAIR_MAX_IMAGES + 1]; ///< the frame number of each
     int nb_images;
 
     int64_t next_frame;          ///< number of the next frame to take; INT64_MIN before any
@@ -63,6 +72,18 @@ struct SdiPair {
     uint8_t *silence;            ///< SILENCE_SAMPLES samples of silence
 
     int has_data;                ///< whether a data stream goes with the frames
+    int data_images;             ///< the images held at which a frame stops waiting for it
+    int adapt;                   ///< whether it stops sooner when the data comes sooner
+    int64_t newest_image;        ///< the frame of the image added last; INT64_MIN before any
+    int lag_now;                 ///< the most images of later frames that had come before a
+                                 ///< data packet, -1 for a packet before its own image, in
+                                 ///< the time running; LAG_NONE without a packet
+    int lag_before;              ///< the same in the time before; LAG_NONE in the first
+    int lag_images;              ///< the images added in the time running
+    int lag_period;              ///< the images of LAG_SECONDS
+    int64_t lag_frame;           ///< the frame of the data packet noted last
+    int nb_lag_frames;           ///< the frames with data noted in the time running,
+                                 ///< LAG_FRAMES at most
     AVPacket **data;             ///< its packets not taken yet, in the order they came
     int64_t *data_frames;        ///< the frame number of each
     int nb_data;
@@ -119,6 +140,10 @@ SdiPair *ff_sdi_pair_alloc(AVRational frame_rate, int sample_size)
     pair->audio_start = INT64_MIN;
     pair->last_data_frame = INT64_MIN;
     pair->taken_frame = INT64_MIN;
+    pair->newest_image = INT64_MIN;
+    pair->lag_now = pair->lag_before = LAG_NONE;
+    pair->lag_frame = INT64_MIN;
+    pair->lag_period = (int)FFMAX(av_rescale(LAG_SECONDS, frame_rate.num, frame_rate.den), 1);
     if (sample_size > 0) {
         pair->audio = av_fifo_alloc2(SAMPLE_RATE / 5, sample_size, AV_FIFO_FLAG_AUTO_GROW);
         pair->silence = av_mallocz((size_t)SILENCE_SAMPLES * sample_size);
@@ -169,7 +194,7 @@ int ff_sdi_pair_add_video(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
         return 0;
     if (pair->nb_images > 0 && frame <= pair->image_frames[pair->nb_images - 1])
         return 0;
-    if (pair->nb_images > MAX_IMAGES_AHEAD)
+    if (pair->nb_images > SDI_PAIR_MAX_IMAGES)
         return AVERROR(EAGAIN);
 
     pair->images[pair->nb_images] = av_packet_alloc();
@@ -181,6 +206,14 @@ int ff_sdi_pair_add_video(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
         return ret;
     }
     pair->image_frames[pair->nb_images++] = frame;
+    pair->newest_image = frame;
+    // The lag noted starts afresh, once that of enough frames is noted to go by
+    if (++pair->lag_images >= pair->lag_period && pair->nb_lag_frames >= LAG_FRAMES) {
+        pair->lag_before = pair->lag_now;
+        pair->lag_now = LAG_NONE;
+        pair->lag_images = 0;
+        pair->nb_lag_frames = 0;
+    }
 
     if (pair->next_frame == INT64_MIN) {
         pair->next_frame = frame;
@@ -241,8 +274,12 @@ int ff_sdi_pair_add_audio(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
     return 0;
 }
 
-int ff_sdi_pair_expect_data(SdiPair *pair)
+int ff_sdi_pair_expect_data(SdiPair *pair, int max_images, int adapt)
 {
+    if (max_images < 1 || max_images > SDI_PAIR_MAX_IMAGES)
+        return AVERROR(EINVAL);
+    pair->data_images = max_images;
+    pair->adapt = adapt;
     pair->data = av_calloc(MAX_DATA, sizeof(*pair->data));
     pair->data_frames = av_calloc(MAX_DATA, sizeof(*pair->data_frames));
     if (!pair->data || !pair->data_frames)
@@ -261,6 +298,31 @@ static void drop_data(SdiPair *pair, int i)
             (pair->nb_data - i) * sizeof(*pair->data_frames));
 }
 
+/* Note how many images of later frames had come before a data packet of frame: a
+ * packet that is left out as late too, so that the frames after it wait longer. */
+static void note_lag(SdiPair *pair, int64_t frame)
+{
+    int lag = -1;
+
+    if (pair->newest_image != INT64_MIN && pair->newest_image >= frame)
+        lag = (int)FFMIN(pair->newest_image - frame, SDI_PAIR_MAX_IMAGES);
+    pair->lag_now = FFMAX(pair->lag_now, lag);
+    if (frame != pair->lag_frame) {
+        pair->lag_frame = frame;
+        pair->nb_lag_frames = FFMIN(pair->nb_lag_frames + 1, LAG_FRAMES);
+    }
+}
+
+/* The images held at which a frame stops waiting for its data: one image more than the
+ * later images the data was noted to come behind, once enough was noted to go by. */
+static int data_wait_images(const SdiPair *pair)
+{
+    if (!pair->adapt ||
+        (pair->lag_before == LAG_NONE && pair->nb_lag_frames < LAG_FRAMES))
+        return pair->data_images;
+    return FFMIN(FFMAX(pair->lag_now, pair->lag_before) + 2, pair->data_images);
+}
+
 /*
  * A data packet without a timestamp goes with the frame after the one taken last.
  */
@@ -271,11 +333,13 @@ int ff_sdi_pair_add_data(SdiPair *pair, const AVPacket *pkt, AVRational time_bas
 
     if (!pair->has_data)
         return 0;
-    if (pkt->pts != AV_NOPTS_VALUE)
+    if (pkt->pts != AV_NOPTS_VALUE) {
         frame = av_rescale_q_rnd(pkt->pts, time_base, av_inv_q(pair->frame_rate),
                                  AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
-    else
+        note_lag(pair, frame);
+    } else {
         frame = pair->taken_frame == INT64_MIN ? 0 : pair->taken_frame + 1;
+    }
     if (pair->taken_frame != INT64_MIN && frame <= pair->taken_frame) {
         pair->data_late++;
         return 0;
@@ -335,14 +399,17 @@ int ff_sdi_pair_ready(const SdiPair *pair, int nb_samples, int flush)
 {
     if (pair->nb_images == 0)
         return 0;
-    if (flush || pair->nb_images >= MAX_IMAGES_AHEAD)
+    if (flush == SDI_PAIR_FLUSH || pair->nb_images >= SDI_PAIR_MAX_IMAGES)
         return 1;
-    // The data of a frame may come after its image, but not after the next one's
-    if (pair->has_data && pair->nb_images < 2 &&
+    // The data stream is not interleaved with the images, so a frame's data may come
+    // after the images of the frames that follow it; it is all there once data of a
+    // later frame has come
+    if (pair->has_data && flush != SDI_PAIR_DATA_DUE &&
+        pair->nb_images < data_wait_images(pair) &&
         (pair->last_data_frame == INT64_MIN ||
          pair->last_data_frame <= pair->image_frames[0]))
         return 0;
-    if (pair->sample_size == 0)
+    if (pair->sample_size == 0 || pair->nb_images >= SDI_PAIR_AUDIO_IMAGES)
         return 1;
     if (pair->audio_start == INT64_MIN)
         return 0;
