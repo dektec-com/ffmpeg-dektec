@@ -43,6 +43,20 @@
 typedef struct SdiPair SdiPair;
 
 /**
+ * The largest number of images the pairing holds. When it holds this many,
+ * ff_sdi_pair_ready() says that the oldest frame is ready, even if its audio or data
+ * is not complete.
+ */
+#define SDI_PAIR_MAX_IMAGES 16
+
+/**
+ * How long a frame waits for its audio, counted in images that the pairing holds. The
+ * frame's own image counts too. When the pairing holds this many, the frame is ready,
+ * and silence replaces the audio that is missing.
+ */
+#define SDI_PAIR_AUDIO_IMAGES 8
+
+/**
  * Allocate a pairing for frames at frame_rate, with audio samples of sample_size bytes,
  * every channel included, or 0 for frames without audio.
  *
@@ -72,12 +86,36 @@ int ff_sdi_pair_add_video(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
 int ff_sdi_pair_add_audio(SdiPair *pair, const AVPacket *pkt, AVRational time_base);
 
 /**
- * Pair the packets of a data stream too: each goes with the frame of its timestamp, and
- * a frame waits for its data until the next frame's image or later data comes. Call it
- * before adding any packet.
+ * Tell the pairing that the frames also have a data stream. Call this before adding
+ * any packet.
+ *
+ * A data packet belongs to the frame of its timestamp. The data stream is not
+ * interleaved with the video, so a frame's data packets can arrive after the images of
+ * later frames. A frame therefore waits for its data. The wait ends when:
+ *  - a data packet of a later frame arrives, which shows that this frame's data is
+ *    complete; or
+ *  - the pairing holds max_images images, counting the frame's own.
+ *
+ * max_images is between 1 and SDI_PAIR_MAX_IMAGES.
+ *
+ * If adapt is nonzero, the pairing measures how late the data really arrives and
+ * shortens the wait to match:
+ *  - For each data packet it records the lag: the number of later images that had
+ *    already arrived. A packet that arrives before its own image has a lag of -1.
+ *  - It keeps the largest lag of the last 30 to 60 seconds. If fewer than 16 frames
+ *    have had data in 30 seconds, the period runs on until 16 frames have had data.
+ *  - A frame then waits until the pairing holds that lag plus 2 images, but never more
+ *    than max_images. This is one image more than the data has needed so far.
+ *  - Until 16 frames have had data, there is too little to measure, and a frame waits
+ *    until the pairing holds max_images images.
+ *
+ * So a frame does not wait when its data arrives before its image. A packet that
+ * arrives after ff_sdi_pair_take() has taken its frame is left out, but its lag is
+ * recorded, so the frames after it wait longer.
+ *
  * @return 0, or a negative error code
  */
-int ff_sdi_pair_expect_data(SdiPair *pair);
+int ff_sdi_pair_expect_data(SdiPair *pair, int max_images, int adapt);
 
 /**
  * Add a packet of the data stream, whose timestamps count in time_base. The pairing
@@ -99,9 +137,28 @@ int ff_sdi_pair_take_data(SdiPair *pair, AVPacket *pkt);
 int ff_sdi_pair_data_late(SdiPair *pair);
 
 /**
- * Tell whether the next frame can be taken with nb_samples samples: its image is there,
- * and so is its audio, or the audio is too late to wait for. With flush set, any image
- * there is ready, its audio or not.
+ * The values of the flush argument of ff_sdi_pair_ready(). They say what a frame waits
+ * for.
+ */
+enum {
+    SDI_PAIR_WAIT     = 0, ///< wait for the frame's audio and its data
+    SDI_PAIR_FLUSH    = 1, ///< wait for nothing; used at the end of the stream
+    SDI_PAIR_DATA_DUE = 2, ///< wait for the audio only; used when the caller needs
+                           ///< the frame now, even if its data is not complete
+};
+
+/**
+ * Tell whether the next frame can be taken with nb_samples samples.
+ *
+ * The frame is ready when its image has arrived and nothing is left to wait for:
+ *  - It waits for its audio until the pairing holds SDI_PAIR_AUDIO_IMAGES images.
+ *  - With a data stream, it waits for its data as ff_sdi_pair_expect_data() describes.
+ *  - When the pairing holds SDI_PAIR_MAX_IMAGES images, it is ready in any case.
+ *
+ * flush is SDI_PAIR_WAIT, SDI_PAIR_FLUSH or SDI_PAIR_DATA_DUE. The enum above says
+ * which of these waits each value skips.
+ *
+ * @return 1 when the frame is ready, 0 when it is not
  */
 int ff_sdi_pair_ready(const SdiPair *pair, int nb_samples, int flush);
 

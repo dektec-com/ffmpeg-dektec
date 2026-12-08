@@ -30,6 +30,7 @@
 #include "libavutil/mathematics.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/time.h"
 #include "libswscale/swscale.h"
 #include "internal.h"
 #include "sdiframe.h"
@@ -1070,18 +1071,25 @@ struct SdiPacker {
     DtSdiAncPacket *anc_out;    ///< the packets the builder takes, placed
     struct AncOrder *anc_order; ///< their order on the lines, while they are placed
     unsigned warned_anc;        ///< the kinds of left-out packets logged, ANC_LEFT_*
+    int64_t anc_late;           ///< total number of packets left out because they
+                                ///< arrived late
+    int64_t anc_late_logged;    ///< time of the last log of late packets, from
+                                ///< av_gettime_relative(); 0 before the first
 };
 
-/* The kinds of ancillary packet the output leaves out, each logged once. */
+/* The kinds of ancillary packet the output leaves out. Each kind is logged once. Late
+ * packets are not in this list: anc_late() logs them with their count. */
 enum {
     ANC_LEFT_PAYLOAD_ID = 1 << 0,   ///< the payload ID, which the packer writes
     ANC_LEFT_AUDIO      = 1 << 1,   ///< audio, which comes from the audio stream
     ANC_LEFT_NO_VANC    = 1 << 2,   ///< a packet in the VANC of a line that has none
     ANC_LEFT_NO_ROOM    = 1 << 3,   ///< VANC packets that fit in no link
     ANC_LEFT_REFUSED    = 1 << 4,   ///< a frame whose packets the builder refused
-    ANC_LEFT_LATE       = 1 << 5,   ///< packets for a frame already built
     ANC_LEFT_MALFORMED  = 1 << 6,   ///< packets cut short, or more than a frame takes
 };
+
+/* The shortest time between two logs of late packets, in microseconds. */
+#define ANC_LATE_LOG_INTERVAL (10 * 1000000)
 
 /* The builder's format of an FFmpeg pixel format it takes as it is, or
  * DT_SDI_PIXFMT_NONE. */
@@ -1370,7 +1378,8 @@ static void next_place(SdiPacker *p)
         p->place = p->place % p->cadence_length + 1;
 }
 
-int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s)
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images,
+                                  int adapt)
 {
     SdiPacker *p = packer;
     AVStream *anc_stream = NULL;
@@ -1395,7 +1404,7 @@ int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s)
     if (!p->anc_pkt || !p->anc_packets || !p->anc_words || !p->anc_out || !p->anc_order)
         return AVERROR(ENOMEM);
     p->anc_stream = anc_stream;
-    return ff_sdi_pair_expect_data(p->pair);
+    return ff_sdi_pair_expect_data(p->pair, max_images, adapt);
 }
 
 int ff_sdi_packer_add(SdiPacker *packer, const AVPacket *pkt)
@@ -1478,6 +1487,25 @@ static void anc_left_out(SdiPacker *p, unsigned kind, const char *reason)
            "out: %s\n", reason);
 }
 
+/*
+ * Count packets of the ST 2038 stream that were left out because they arrived late,
+ * and log the total so far. The first late packet is logged at once. After that the
+ * log repeats at most once per ANC_LATE_LOG_INTERVAL, for as long as packets keep
+ * arriving late.
+ */
+static void anc_late(SdiPacker *p, int late)
+{
+    int64_t now = av_gettime_relative();
+
+    p->anc_late += late;
+    if (p->anc_late_logged != 0 && now - p->anc_late_logged < ANC_LATE_LOG_INTERVAL)
+        return;
+    p->anc_late_logged = now;
+    av_log(p->log_ctx, AV_LOG_WARNING, "Ancillary packets of the ST 2038 stream are left "
+           "out: they came after their frame was built, %"PRId64" packets of the stream "
+           "so far\n", p->anc_late);
+}
+
 /* Whether line, numbered from 1, is a line of the vertical blanking, outside the
  * picture's lines. */
 static int is_vanc_line(const struct SdiInfo *info, int line)
@@ -1508,7 +1536,8 @@ static int compare_anc(const void *a, const void *b)
  * the active part, else in the VANC; in the luma or chroma stream by their flag; in 3G
  * level B on the link of their line; in 2160p the VANC's on the first link where they
  * fit, the HANC's on the first. Left out, and logged once: the payload ID, audio, VANC
- * on a line that has none, and VANC that fits in no link.
+ * on a line that has none, and VANC that fits in no link. Left out too, and logged with
+ * their count: packets that came after their frame was built.
  */
 static void take_anc(SdiPacker *p, DtSdiAncData *anc)
 {
@@ -1524,6 +1553,7 @@ static void take_anc(SdiPacker *p, DtSdiAncData *anc)
     int nb = 0, nb_words = 0, out = 0, field = 0;
     int used[4][2] = { { 0 } };
     int used_line = 0;
+    int late;
 
     memset(anc, 0, sizeof(*anc));
     while (ff_sdi_pair_take_data(p->pair, p->anc_pkt) > 0) {
@@ -1532,8 +1562,9 @@ static void take_anc(SdiPacker *p, DtSdiAncData *anc)
                          "more than the output takes");
         av_packet_unref(p->anc_pkt);
     }
-    if (ff_sdi_pair_data_late(p->pair) > 0)
-        anc_left_out(p, ANC_LEFT_LATE, "they came after their frame was built");
+    late = ff_sdi_pair_data_late(p->pair);
+    if (late > 0)
+        anc_late(p, late);
     if (nb == 0)
         return;
     if (level_b)

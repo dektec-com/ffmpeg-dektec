@@ -301,9 +301,33 @@ up to 16 channels, each image with the audio of its time. An SDI file can be
 sent as it is, with @code{-c copy}. Each frame's payload ID says what its video
 is, HLG or PQ and BT.2020 among it, from the frame's colour properties as the
 @code{sdi} muxer has it. A data stream of @code{smpte_2038} puts its ancillary
-packets into the frames, as the @code{sdi} muxer does; so an SDI input's
-ancillary data goes out with the video, through filters too, with the
-@code{dektec} input's @option{smpte2038} option:
+packets into the frames, as the @code{sdi} muxer does.
+
+The data stream is not interleaved with the video, so a frame's packets can
+arrive after the images of later frames. A frame therefore waits for its
+packets before it is sent:
+@itemize
+@item
+The wait ends as soon as a packet of a later frame arrives.
+@item
+Otherwise a frame waits at most 200 ms.
+@item
+The output measures how late the packets arrive, and shortens the wait to one
+frame more than the most delayed packet needed. It does so once 16 frames have
+had packets. It measures over the last 30 to 60 seconds, or longer when fewer
+than 16 frames have had packets in that time.
+@item
+A frame does not wait when its packets arrive before its image.
+@item
+A frame is sent without waiting longer when the card has fewer than two frames
+left to send, or less than half its buffer, whichever is less.
+@end itemize
+
+A packet that arrives after its frame was sent is left out. A warning gives the
+number of packets left out. The frames after such a packet wait longer.
+
+So the ancillary data of an SDI input can go out with the video, also through
+filters. Set the @code{dektec} input's @option{smpte2038} option for that:
 @example
 ffmpeg -smpte2038 1 -f dektec -i 217800024:1 -map 0 -vf hflip -c:v wrapped_avframe \
     -c:a copy -c:d copy -f dektec 217800024:5

@@ -38,6 +38,7 @@
 #include "libavutil/opt.h"
 #include "sdicommon.h"
 #include "sdiframe.h"
+#include "sdipair.h"
 
 #include "cdtapi_sdi.h"
 
@@ -350,7 +351,9 @@ static int sdi_init(AVFormatContext *s)
                               sdi->option_audio_nr_ch);
     if (ret < 0)
         return ret;
-    ret = ff_sdi_packer_find_anc_stream(sdi->packer, s);
+    // A file is not written in real time, so a frame can wait for its data as long as
+    // it waits for its audio. The wait does not adapt.
+    ret = ff_sdi_packer_find_anc_stream(sdi->packer, s, SDI_PAIR_AUDIO_IMAGES, 0);
     if (ret < 0)
         return ret;
     ff_sdi_packer_count_places(sdi->packer);

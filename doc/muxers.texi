@@ -3535,11 +3535,17 @@ in 720p all of them, and from 1080 lines up BT.601 and 4:3. A @code{v210} stream
 has only the stream's colour, which @command{ffmpeg} takes from the first frame
 it encodes.
 
-A data stream of @code{smpte_2038}, as the @code{sdi} demuxer and the
-@code{dektec} input give it with their @option{smpte2038} option or the
-@code{mpegts} demuxer reads it, puts its ancillary packets into the frames:
-each frame those with its image's timestamp, which it waits for until the next
-image comes. A packet goes on its line, in the horizontal blanking when its
+A data stream of @code{smpte_2038} puts its ancillary packets into the frames.
+Such a stream comes from the @code{sdi} demuxer or the @code{dektec} input with
+their @option{smpte2038} option, or from the @code{mpegts} demuxer. Each frame
+gets the packets that have its image's timestamp. The data stream is
+not interleaved with the video, so a frame's packets can arrive after the
+images of later frames. A frame therefore waits for its packets. The wait ends
+when a packet of a later frame arrives, or when eight images are waiting,
+counting the frame's own. A packet that arrives after its frame was built is
+left out. A warning gives the number of packets left out, and repeats at most
+every ten seconds while more arrive late. A packet goes on its line, in the
+horizontal blanking when its
 horizontal offset lies past the active part and else in the vertical blanking,
 in the luma or chroma stream its flag says, the packets of a line in the order
 of their offsets and packed one after the other from the start of the

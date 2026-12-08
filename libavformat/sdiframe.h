@@ -205,19 +205,35 @@ size_t ff_sdi_packer_frame_size(const SdiPacker *packer);
 void ff_sdi_packer_count_places(SdiPacker *packer);
 
 /**
- * Take the ancillary packets of the smpte_2038 stream of s, if it has one, into the
- * frames; s with more than one is refused. Each frame takes the packets with its
- * image's timestamp, which it waits for until the next image or later packets come.
- * Each goes in the HANC when its horizontal offset lies past the active part, else in
- * the VANC, in the luma or chroma stream by its flag, in the order of the lines and
- * offsets; in 3G level B on the link of its line, in 2160p the VANC's on the first link
- * with room, the HANC's on the first. Left out, each kind logged once: the payload ID,
- * which the packer writes from the video's colour; audio, which comes from the audio
- * stream; VANC on a line without; VANC that fits in no link; and packets the builder
- * refuses, the frame then going without them. Call it before the first packet.
+ * Put the ancillary packets of the smpte_2038 stream of s into the frames, if s has
+ * such a stream. Call this before the first packet. More than one such stream is an
+ * error.
+ *
+ * A frame gets the packets that have its image's timestamp. It waits for them as
+ * ff_sdi_pair_expect_data() describes, which also explains max_images and adapt.
+ * Packets that arrive after their frame was built are left out, and their count is
+ * logged.
+ *
+ * Where a packet goes:
+ *  - in the HANC when its horizontal offset lies past the active part, else in the
+ *    VANC;
+ *  - in the luma or the chroma stream, as its flag says;
+ *  - in the order of the lines and offsets;
+ *  - in 3G level B, on the link of its line;
+ *  - in 2160p, a VANC packet on the first link with room, a HANC packet on the first
+ *    link.
+ *
+ * These packets are left out, and each kind is logged once:
+ *  - the payload ID, which the packer writes from the video's colour properties;
+ *  - audio, which comes from the audio stream;
+ *  - a VANC packet on a line that has no VANC;
+ *  - a VANC packet that fits in no link;
+ *  - packets that the builder refuses; the frame then goes without them.
+ *
  * @return 0, or a negative error code
  */
-int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s);
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images,
+                                  int adapt);
 
 /**
  * Hand the packer a packet of the video, the audio or the ST 2038 stream; one of

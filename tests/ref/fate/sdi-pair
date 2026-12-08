@@ -1,0 +1,79 @@
+in order
+frame 0: a b, late 0
+frame 1: c, late 0
+frame 2: d, late 0
+overtaken
+frame 0: a b c, late 0
+frame 1: d, late 0
+frame 2: e, late 0
+far behind
+frame 0:, late 0
+frame 1: b, late 1
+frame 2: c, late 0
+frame 3:, late 0
+frame 4:, late 0
+frame 5:, late 0
+frame 6:, late 0
+frame 7:, late 0
+flushed
+frame 0: a, late 0
+frame 1:, late 0
+frame 2:, late 1
+data due
+frame 0: a, late 0
+frame 1: b, late 0
+frame 2:, late 1
+wait three
+frame 0:, late 0
+frame 1: b, late 1
+frame 2:, late 0
+frame 3:, late 0
+frame 4:, late 0
+audio cap
+frame 0:, late 0
+frame 1:, late 0
+frame 2:, late 0
+frame 3:, late 0
+frame 4:, late 0
+frame 5:, late 0
+frame 6:, late 0
+frame 7:, late 0
+stream, not adapting
+frames 0 to 39: behind 5 to 5 images, 0 packets late
+frames 40 to 79: behind 2 to 8 images, 0 packets late
+frames 80 to 1599: behind 2 to 8 images, 0 packets late
+frames 1600 to 2299: behind 2 to 8 images, 0 packets late
+frames 2300 to 2300: behind 8 to 8 images, 0 packets late
+frames 2301 to 2399: behind 1 to 8 images, 0 packets late
+stream, adapting
+frames 0 to 39: behind 5 to 5 images, 0 packets late
+frames 40 to 79: behind 2 to 5 images, 0 packets late
+frames 80 to 1599: behind 1 to 5 images, 0 packets late
+frames 1600 to 2299: behind 1 to 1 images, 0 packets late
+frames 2300 to 2300: behind 1 to 1 images, 0 packets late
+frames 2301 to 2399: behind 1 to 4 images, 1 packets late
+seldom, adapting
+frames 0 to 799: behind 3 to 8 images, 0 packets late
+frames 800 to 1599: behind 4 to 8 images, 0 packets late
+frames 1600 to 2399: behind 3 to 8 images, 0 packets late
+frames 2400 to 3199: behind 4 to 8 images, 0 packets late
+frames 3200 to 3999: behind 3 to 8 images, 0 packets late
+frames 4000 to 4799: behind 4 to 8 images, 0 packets late
+frames 4800 to 5599: behind 3 to 8 images, 0 packets late
+frames 5600 to 6399: behind 4 to 8 images, 0 packets late
+frames 6400 to 7199: behind 3 to 8 images, 0 packets late
+frames 7200 to 7999: behind 4 to 8 images, 0 packets late
+frames 8000 to 8799: behind 3 to 8 images, 0 packets late
+frames 8800 to 9599: behind 4 to 8 images, 0 packets late
+frames 9600 to 10399: behind 3 to 8 images, 0 packets late
+frames 10400 to 11199: behind 4 to 8 images, 0 packets late
+frames 11200 to 11999: behind 3 to 8 images, 0 packets late
+frames 12000 to 12799: behind 4 to 4 images, 0 packets late
+frames 12800 to 13599: behind 3 to 4 images, 0 packets late
+frames 13600 to 14399: behind 4 to 4 images, 0 packets late
+frames 14400 to 15199: behind 3 to 4 images, 0 packets late
+frames 15200 to 15999: behind 4 to 4 images, 0 packets late
+frames 16000 to 16799: behind 3 to 4 images, 0 packets late
+frames 16800 to 17599: behind 4 to 4 images, 0 packets late
+frames 17600 to 18399: behind 3 to 4 images, 0 packets late
+frames 18400 to 19199: behind 1 to 4 images, 0 packets late
