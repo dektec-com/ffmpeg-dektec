@@ -347,7 +347,7 @@ dektec_sdi_out(){
     cleanfiles="$cleanfiles $sinkfile"
     rm -f $sinkfile
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=$port:$(dektec_env_path $sinkfile) \
-        ffmpeg "$@" -f dektec 9217800001:$port || return
+        ffmpeg "$@" -realtime 0 -f dektec 9217800001:$port || return
     do_md5sum $sinkfile | awk '{print $1}'
 }
 
@@ -375,7 +375,7 @@ dektec_sdi_copy_out(){
     rm -f $sinkfile
     ffmpeg -y "$@" -f sdi $(target_path $srcfile) || return
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=$port:$(dektec_env_path $sinkfile) \
-        ffmpeg -i $(target_path $srcfile) -c copy -f dektec 9217800001:$port || return
+        ffmpeg -i $(target_path $srcfile) -c copy -realtime 0 -f dektec 9217800001:$port || return
     do_md5sum $sinkfile | awk '{print $1}'
 }
 
@@ -393,7 +393,7 @@ dektec_sdi_copy_out_std(){
     ffmpeg -y "$@" -sdi_standard $standard -f sdi $(target_path $srcfile) || return
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=$port:$(dektec_env_path $sinkfile) \
         ffmpeg -i $(target_path $srcfile) -c copy -sdi_standard $standard \
-        -f dektec 9217800001:$port || return
+        -realtime 0 -f dektec 9217800001:$port || return
     do_md5sum $sinkfile | awk '{print $1}'
 }
 
@@ -409,7 +409,7 @@ dektec_sdi_colour(){
     cleanfiles="$cleanfiles $srcfile"
     rm -f $srcfile
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=3:$(dektec_env_path $srcfile) \
-        ffmpeg "$@" -sdi_standard $standard -f dektec 9217800001:3 || return
+        ffmpeg "$@" -sdi_standard $standard -realtime 0 -f dektec 9217800001:3 || return
     CDTAPI_SIM=1 CDTAPI_SIM_REALTIME=0 CDTAPI_SIM_SDI_SOURCE=1:$vidstd:$(dektec_env_path $srcfile) \
         run ffprobe${PROGSUF}${EXECSUF} -bitexact -v error -select_streams v \
         -read_intervals %+#2 -show_entries $SDI_COLOUR_ENTRIES -of compact \
@@ -438,7 +438,7 @@ dektec_sdi_smpte2038(){
     run $api write $(target_path $srcfile) $profile $num $den 10 || return
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=3:$(dektec_env_path $sdifile) \
         ffmpeg -i $(target_path $srcfile) "$@" -map 1:v -map 2:a -map 0:d -c:d copy \
-        -sdi_standard $standard -f dektec 9217800001:3 || return
+        -sdi_standard $standard -realtime 0 -f dektec 9217800001:3 || return
     CDTAPI_SIM=1 CDTAPI_SIM_REALTIME=0 CDTAPI_SIM_SDI_SOURCE=1:$vidstd:$(dektec_env_path $sdifile) \
         ffmpeg -y -f dektec -smpte2038 1 -i 9217800001:1 -map 0:d -c copy -frames:d 12 \
         -flags +bitexact -fflags +bitexact -f mpegts $(target_path $tsfile) || return
@@ -460,7 +460,7 @@ dektec_sdi_loop(){
     cleanfiles="$cleanfiles $srcfile"
     rm -f $srcfile
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=3:$(dektec_env_path $srcfile) \
-        ffmpeg "$@" -sdi_standard $standard -f dektec 9217800001:3 || return
+        ffmpeg "$@" -sdi_standard $standard -realtime 0 -f dektec 9217800001:3 || return
     CDTAPI_SIM=1 CDTAPI_SIM_REALTIME=0 CDTAPI_SIM_SDI_SOURCE=1:$vidstd:$(dektec_env_path $srcfile) \
         framemd5 -f dektec -i 9217800001:1 -frames:v $frames -map 0 -c:v rawvideo -c:a pcm_s24le
 }
@@ -513,7 +513,7 @@ dektec_sdi_out_demux(){
     cleanfiles="$cleanfiles $sinkfile"
     rm -f $sinkfile
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_SINK=$port:$(dektec_env_path $sinkfile) \
-        ffmpeg "$@" -sdi_standard $standard -f dektec 9217800001:$port || return
+        ffmpeg "$@" -sdi_standard $standard -realtime 0 -f dektec 9217800001:$port || return
     framemd5 -no_header 1 -sdi_standard $standard -f sdi -i $(target_path $sinkfile) \
         -map 0 -c:v rawvideo -c:a pcm_s24le
 }
@@ -528,11 +528,32 @@ dektec_sdi_out_starve(){
     logfile="${outdir}/${test}.log"
     cleanfiles="$cleanfiles $logfile"
     CDTAPI_SIM=1 CDTAPI_SIM_SDI_STARVE=$port:$frames:1 \
-        ffmpeg "$@" -f dektec 9217800001:$port 2> $logfile || return
+        ffmpeg "$@" -realtime 0 -f dektec 9217800001:$port 2> $logfile || return
     if grep -q "ran out of frames to send" $logfile; then
         echo "started again after an underflow"
     else
         echo "no underflow"
+    fi
+}
+
+# dektec_sdi_out_realtime PORT MIN ARGS... sends ARGS' output through port PORT with the
+# output's realtime option on, as it is by default, and says whether the output sent at
+# least MIN frames of the source and the card never ran out of frames. How many frames
+# are dropped at the start depends on the machine, so the test does not count them.
+dektec_sdi_out_realtime(){
+    port=$1
+    min=$2
+    shift 2
+    logfile="${outdir}/${test}.log"
+    cleanfiles="$cleanfiles $logfile"
+    CDTAPI_SIM=1 ffmpeg "$@" -v verbose -f dektec 9217800001:$port 2> $logfile || return
+    sent=$(sed -n 's/.*Sent: frames=\([0-9]*\) .*/\1/p' $logfile)
+    if grep -q "ran out of frames to send" $logfile; then
+        echo "the card ran out of frames"
+    elif [ "${sent:-0}" -ge $min ]; then
+        echo "sent on the clock of the card"
+    else
+        echo "sent ${sent:-no} frames"
     fi
 }
 

@@ -27,6 +27,7 @@
 
 #include "avdevice.h"
 #include "dektec_common.h"
+#include "dektec_sched.h"
 #include "libavcodec/codec_desc.h"
 #include "libavformat/avformat.h"
 #include "libavformat/sdicommon.h"
@@ -36,6 +37,7 @@
 #include "libavutil/internal.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/thread.h"
 #include "libavutil/time.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/x86/cpu.h"
@@ -71,10 +73,48 @@ typedef struct DekTecMuxContext {
     int64_t serial_number;
     DtDevice* device;
     DtOutpChannel* output;
-    int is_preloading;
-    int64_t total_underflows;       // Times the card ran out of frames while sending
-    int64_t frames_sent;            // The SDI frames handed to the card
     int raw_frame_size;             // Size in bytes of a frame as the FIFO stores it
+
+    int delay_ms;                   // The delay option
+    int reserve_ms;                 // The reserve option
+    int realtime;                   // The realtime option
+    int reserve;                    // The reserve in frames, rounded up
+    int64_t delay_ns;               // The delay in ns
+    AVRational frame_rate;          // The frame rate of the standard
+    int64_t frame_ns;               // The frame period in ns
+    int video_index;                // The index of the video stream
+
+    // The sender: the thread that gives the card its frames. The lock guards the
+    // packer's pairing and the fields up to is_sending.
+    pthread_t sender;
+    int has_sender;                 // The thread runs and has not been joined
+    int has_lock;                   // The lock and the conditions exist
+    pthread_mutex_t lock;
+    pthread_cond_t wake_sender;     // A packet arrived, or no packet follows
+    pthread_cond_t wake_writer;     // A frame left the pairing, or the sender stopped
+    int no_more;                    // No packet follows: the stream ended
+    int64_t writer_wait_us;         // The longest that a packet waited to be added
+    int sender_done;                // The sender stopped
+    int sender_error;               // Its error, or 0
+    FFDektecRef ref;                // The reference point, which realtime uses
+
+    // What only the sender uses
+    int is_sending;                 // The card sends
+    int is_first;                   // The next frame takes the place nearest to its due time:
+                                    // none has gone out since the card started, or since the
+                                    // source fell behind
+    int64_t start_us;               // When the card started, from av_gettime_relative()
+    int64_t last_frame_us;          // When the last frame went to the card; 0 before
+    int warned_realtime;            // The hint at the realtime option was given
+    int warned_reserve;             // The card cannot hold the reserve, and this was said
+    int64_t frames_sent;            // The frames of the source handed to the card
+    int64_t dropped_frames;         // Frames dropped because they were too old
+    int64_t black_frames;           // Places filled with a black frame
+    int64_t repeated_frames;        // Places filled with the last frame again
+    int64_t total_underflows;       // Times the card ran out of frames while sending
+    int64_t offset_count;           // Frames whose start was compared with their due time
+    int64_t offset_min, offset_max; // The earliest and latest start against the due time
+    int64_t offset_sum;             // The sum of these differences
 
     void (*copy)(const AVFrame *src, AvFifo_Frame *dst);
     void (*copy_interlaced)(const AVFrame *src, AvFifo_Frame *field0, AvFifo_Frame *field1);
@@ -124,6 +164,9 @@ typedef struct DekTecMuxContext {
 #define St2110_PackingMode_Line 2
 static const AVOption options[] = {
     { "sdi_standard", "", OFFSET(option_standard), AV_OPT_TYPE_STRING, {.str = ""}, 0, 0, AV_OPT_FLAG_ENCODING_PARAM, NULL},
+    { "delay", "how long after a frame arrives it goes onto the cable, in ms", OFFSET(delay_ms), AV_OPT_TYPE_INT, { .i64 = 240 }, 1, 1000, AV_OPT_FLAG_ENCODING_PARAM, NULL},
+    { "realtime", "the source delivers at its own rate: a frame that is too old is dropped", OFFSET(realtime), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, AV_OPT_FLAG_ENCODING_PARAM, NULL},
+    { "reserve", "how far ahead of the cable the card gets its frames, in ms", OFFSET(reserve_ms), AV_OPT_TYPE_INT, { .i64 = 120 }, 80, 200, AV_OPT_FLAG_ENCODING_PARAM, NULL},
     { "threads", "threads an SDI frame is coded over: auto, 1 for one, or more", OFFSET(threads), AV_OPT_TYPE_INT, { .i64 = FF_DEKTEC_THREADS_AUTO }, 0, INT_MAX, AV_OPT_FLAG_ENCODING_PARAM, "threads"},
     { "auto", "4 threads, and as many pieces as the standard calls for", 0, AV_OPT_TYPE_CONST, { .i64 = FF_DEKTEC_THREADS_AUTO }, 0, 0, AV_OPT_FLAG_ENCODING_PARAM, "threads"},
 
@@ -186,30 +229,68 @@ static const AVOption options[] = {
 // How long the output waits for room for a frame in the card's buffer, in ms.
 #define LEND_TIMEOUT_MS 2000
 
-// A frame that waits for its ST 2038 data is sent anyway when the card's FIFO holds
-// fewer than this many frames, or less than half its size, whichever is smaller.
-#define DUE_FRAMES 2
+// How long the sender sleeps when it has nothing to do, in microseconds.
+#define SENDER_SLEEP_US 1000
 
-// The longest time a frame waits for its ST 2038 data, in ms. The wait is shorter when
-// the data arrives sooner.
-#define ANC_WAIT_MS 200
+// The window of the reference point, in ns: it is the smallest difference between
+// arrival and timestamp of this long.
+#define REF_WINDOW_NS (10 * (int64_t)1000000000)
+
+// An empty place gets the last frame again while the last frame of the source is no
+// older than this, in microseconds. After that it is black.
+#define REPEAT_US 500000
+
+// How long after its start a card may take to tell its frame grid, in microseconds.
+// After that the sender estimates when a frame will start.
+#define GRID_WAIT_US 1000000
+
+// The number of dropped frames from which the output hints at the realtime option, when
+// it has dropped more frames than it has sent.
+#define DROPS_FOR_HINT 50
 
 /*
- * Make the card start sending once its FIFO is three quarters full. Until then the
- * card holds the frames and sends nothing.
+ * The SDI output has two parts.
  *
- * This is called after every frame handed to the card. Several frames that waited for
- * their data can become ready at once, and a card that is not sending yet has no room
- * for more frames than its FIFO holds.
+ * The writer is outpchannel_write_packet(). It puts each packet into the packer's
+ * pairing and notes when an image arrived. It does not touch the card.
+ *
+ * The sender is a thread. It alone calls the card. It gives the card a frame for every
+ * place on the cable, and it builds each frame in the room that the card lends.
+ *
+ * With the realtime option, a frame is due on the cable at its timestamp plus the
+ * reference point plus the delay. The card starts when the output opens, with black
+ * frames, so that it knows its frame grid before the first image arrives. For every
+ * place the sender then decides with ff_dektec_sched_place(): the oldest frame is
+ * dropped as too old, it goes into the place, or the place gets a filler frame.
+ *
+ * Without the option the source may be faster than the card, as a file is. There is no
+ * due time: every frame goes out once, in order, when it is complete, and the writer
+ * waits when the pairing is full. The card starts when it holds the reserve.
  */
-static int start_when_filled(AVFormatContext *s)
+
+/* A time of the card's clock in nanoseconds. */
+static int64_t tod_ns(DtTimeOfDay time)
+{
+    return (int64_t)time.Seconds * 1000000000 + time.Nanoseconds;
+}
+
+/* The timestamp of a frame in nanoseconds: its number times the frame period. */
+static int64_t frame_time_ns(const DekTecMuxContext *context, int64_t frame)
+{
+    return av_rescale(frame, context->frame_rate.den * (int64_t)1000000000,
+                      context->frame_rate.num);
+}
+
+/*
+ * Get the number of complete frames that the card holds and has not started to send,
+ * whether it has room for one more, and how many it can hold.
+ */
+static int card_level(AVFormatContext *s, int *frames, int *has_room, int *capacity)
 {
     DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
     int fifo_size, fifo_load;
     unsigned int result;
 
-    if (!context->is_preloading)
-        return 0;
     result = DtOutpChannel_GetFifoSize(context->output, &fifo_size);
     if (result == DTAPI_OK)
         result = DtOutpChannel_GetFifoLoad(context->output, &fifo_load);
@@ -217,95 +298,459 @@ static int start_when_filled(AVFormatContext *s)
         av_log(s, AV_LOG_ERROR, "Could not get fifo load from DtOutpChannel\n");
         return AVERROR(EIO);
     }
-    if (fifo_load < (fifo_size * 3) / 4)
-        return 0;
+    *frames = fifo_load / context->raw_frame_size;
+    *capacity = fifo_size / context->raw_frame_size;
+    *has_room = (int64_t)fifo_load + context->raw_frame_size <= fifo_size;
+    return 0;
+}
+
+/* The reserve in frames, which is no more than the card can hold. */
+static int card_reserve(AVFormatContext *s, int capacity)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int reserve = FFMIN(context->reserve, capacity);
+
+    if (reserve < context->reserve && !context->warned_reserve) {
+        av_log(s, AV_LOG_WARNING, "The card holds no more than %d frames; the reserve "
+               "is %d frames, not %d\n", capacity, reserve, context->reserve);
+        context->warned_reserve = 1;
+    }
+    return reserve;
+}
+
+/* Let the card start to send. It must hold a frame. */
+static int start_card(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    unsigned int result;
+
     result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_SEND);
     if (result != DTAPI_OK) {
-        av_log(s, AV_LOG_ERROR, "Could not set TX control to SEND\n");
+        av_log(s, AV_LOG_ERROR, "Could not set TX control to SEND: %s\n",
+               DtapiResult2Str(result));
         return AVERROR(EIO);
     }
-    context->is_preloading = 0;
+    context->is_sending = 1;
+    context->is_first = 1;
+    context->start_us = av_gettime_relative();
     return 0;
 }
 
 /*
- * Build the packer's next frame in a buffer that the card lends, and hand the buffer
- * back to the card. A frame that the builder refuses is sent as a black frame, because
- * the card lends no new buffer until this one is handed back.
+ * Find out whether the card ran out of frames, and if so make it hold, so that it can
+ * start again as it started. Return 1 when it ran out, 0 when not.
+ *
+ * While frames are built in its buffer the channel fills in nothing: a frame that comes
+ * too late leaves the card without data, and the receiver loses the signal. The
+ * formatter reports that while it runs; a card that ran dry altogether reports it on
+ * its DMA side only. The card then goes on when frames come again, on a frame grid of
+ * its own, and in 3G level B with each picture possibly in the other field. So the
+ * frames in the FIFO are dropped, and the card holds until it is filled again.
  */
-static int send_frame(AVFormatContext *s)
+static int check_underflow(AVFormatContext *s)
 {
     DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
-    DtSdiView *view = ff_sdi_packer_view(context->packer);
+    int flags = 0, latched = 0;
     unsigned int result;
 
-    result = DtOutpChannel_AcquireFrame(context->output, view, LEND_TIMEOUT_MS);
+    result = DtOutpChannel_GetFlags(context->output, &flags, &latched);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not get flags from DtOutpChannel\n");
+        return AVERROR(EIO);
+    }
+    if ((latched & (DTAPI_TX_FIFO_UFL | DTAPI_TX_DMA_UFL)) == 0)
+        return 0;
+    TIMED_LOG(s, AV_LOG_WARNING, "The card ran out of frames to send before frame "
+              "%"PRId64": holding and starting again\n", context->frames_sent);
+    av_log(s, AV_LOG_VERBOSE, "The underflow was reported by %s\n",
+           (latched & DTAPI_TX_FIFO_UFL) && (latched & DTAPI_TX_DMA_UFL) ?
+           "the formatter and the DMA" :
+           (latched & DTAPI_TX_FIFO_UFL) ? "the formatter" : "the DMA");
+    context->total_underflows++;
+    result = DtOutpChannel_ClearFifo(context->output);
+    if (result == DTAPI_OK)
+        result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_HOLD);
+    if (result != DTAPI_OK) {
+        av_log(s, AV_LOG_ERROR, "Could not start DtOutpChannel again: %s\n",
+               DtapiResult2Str(result));
+        return AVERROR(EIO);
+    }
+    context->is_sending = 0;
+    return 1;
+}
+
+/* Take room for a frame from the card, into the packer's view. */
+static int acquire_frame(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    unsigned int result;
+
+    result = DtOutpChannel_AcquireFrame(context->output,
+                                        ff_sdi_packer_view(context->packer),
+                                        LEND_TIMEOUT_MS);
     if (result != DTAPI_OK) {
         av_log(s, AV_LOG_ERROR, "Could not take room for a frame from "
                "DtOutpChannel: %s\n", DtapiResult2Str(result));
         return AVERROR(EIO);
     }
-    ff_sdi_packer_build(context->packer);
-    result = DtOutpChannel_CommitFrame(context->output, view);
+    return 0;
+}
+
+/* Hand the card the frame that was built in the packer's view. */
+static int commit_frame(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    unsigned int result;
+
+    result = DtOutpChannel_CommitFrame(context->output,
+                                       ff_sdi_packer_view(context->packer));
     if (result != DTAPI_OK) {
         av_log(s, AV_LOG_ERROR, "Could not hand DtOutpChannel the frame: %s\n",
                DtapiResult2Str(result));
         return AVERROR(EIO);
     }
-    context->frames_sent++;
-    return start_when_filled(s);
+    return 0;
 }
 
 /*
- * Send every frame that the packer has ready. With flush set, send every frame that it
- * holds.
+ * Hand the card the next frame of the source. The lock is held only while the frame's
+ * parts are taken out of the pairing, not while the frame is built. A frame that the
+ * builder refuses goes out black, because the card lends no new room until this room is
+ * handed back.
  */
-static int send_ready_frames(AVFormatContext *s, int flush)
+static int send_frame(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int ret = acquire_frame(s);
+    int taken;
+
+    if (ret < 0)
+        return ret;
+    pthread_mutex_lock(&context->lock);
+    taken = ff_sdi_packer_take(context->packer);
+    ff_dektec_ref_sent(&context->ref);
+    pthread_cond_signal(&context->wake_writer);
+    pthread_mutex_unlock(&context->lock);
+    if (taken < 0)
+        ff_sdi_packer_build_black(context->packer);
+    else
+        ff_sdi_packer_build_taken(context->packer);
+    ret = commit_frame(s);
+    if (ret < 0)
+        return ret;
+    if (taken < 0)
+        return taken;
+    context->frames_sent++;
+    context->last_frame_us = av_gettime_relative();
+    return 0;
+}
+
+/*
+ * Hand the card a filler frame for a place that has no frame of the source: the last
+ * frame again, with silence and without its data, or a black frame when there is no
+ * last frame or it is older than REPEAT_US.
+ */
+static int send_filler(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int is_black = context->last_frame_us == 0 ||
+                   av_gettime_relative() - context->last_frame_us > REPEAT_US;
+    int ret = acquire_frame(s);
+
+    if (ret < 0)
+        return ret;
+    if (is_black) {
+        ff_sdi_packer_build_black(context->packer);
+        context->black_frames++;
+    } else {
+        ff_sdi_packer_build_again(context->packer);
+        context->repeated_frames++;
+    }
+    return commit_frame(s);
+}
+
+/* Drop the oldest frame of the source, which is too old to go out. */
+static int drop_frame(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int is_behind = 0;
+    int ret;
+
+    pthread_mutex_lock(&context->lock);
+    ret = ff_sdi_packer_drop(context->packer);
+    if (ret >= 0)
+        is_behind = ff_dektec_ref_dropped(&context->ref, context->frame_ns);
+    pthread_cond_signal(&context->wake_writer);
+    pthread_mutex_unlock(&context->lock);
+    if (ret < 0)
+        return ret;
+    context->dropped_frames++;
+    if (context->dropped_frames >= DROPS_FOR_HINT &&
+        context->dropped_frames > context->frames_sent && !context->warned_realtime) {
+        av_log(s, AV_LOG_WARNING, "%"PRId64" frames arrived too old to go out and were "
+               "dropped, more than were sent. A source that is faster than real time, "
+               "such as a file read without -re, needs -realtime 0\n",
+               context->dropped_frames);
+        context->warned_realtime = 1;
+    }
+    if (is_behind) {
+        // The next frame goes into the place nearest to its new due time
+        context->is_first = 1;
+        TIMED_LOG(s, AV_LOG_WARNING, "The source fell behind: every frame of %d ms was "
+                  "too old and was dropped. The delay now counts from the frames as "
+                  "they arrive\n", FF_DEKTEC_BEHIND_NS / 1000000);
+    }
+    return 0;
+}
+
+/* Let the sender sleep until a packet arrives, and at most SENDER_SLEEP_US. */
+static void sender_wait(DekTecMuxContext *context)
+{
+    int64_t until = av_gettime() + SENDER_SLEEP_US;
+    struct timespec time = { .tv_sec = until / 1000000,
+                             .tv_nsec = until % 1000000 * 1000 };
+
+    pthread_mutex_lock(&context->lock);
+    pthread_cond_timedwait(&context->wake_sender, &context->lock, &time);
+    pthread_mutex_unlock(&context->lock);
+}
+
+/*
+ * The sender with the realtime option. It keeps the reserve of frames in the card. When
+ * the card holds fewer, it fills the next place on the cable: with the oldest frame of
+ * the source when that is due there, or with a filler frame.
+ */
+static int send_realtime(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+
+    for (;;) {
+        DtTimeOfDay time = { 0 };
+        int level, has_room, capacity, reserve, no_more, has_ref, is_known, what;
+        int64_t oldest, ref = 0, now_us, now_ns, place_ns, due_ns = 0;
+        int ret = card_level(s, &level, &has_room, &capacity);
+
+        if (ret < 0)
+            return ret;
+        reserve = card_reserve(s, capacity);
+        if (!context->is_sending) {
+            // The card starts with the reserve of filler frames
+            ret = level < reserve && has_room ? send_filler(s) : start_card(s);
+            if (ret < 0)
+                return ret;
+            continue;
+        }
+        ret = check_underflow(s);
+        if (ret < 0)
+            return ret;
+        if (ret > 0)
+            continue;
+
+        now_us = av_gettime_relative();
+        pthread_mutex_lock(&context->lock);
+        no_more = context->no_more;
+        oldest = ff_sdi_packer_oldest_frame(context->packer);
+        has_ref = ff_dektec_ref_get(&context->ref, now_us * 1000, &ref);
+        pthread_mutex_unlock(&context->lock);
+        if (no_more && oldest == INT64_MIN)
+            return 0;
+        if (level >= reserve || !has_room) {
+            sender_wait(context);
+            continue;
+        }
+
+        // The next place on the cable. The card's clock and the system's clock are read
+        // together, to convert the arrival times, which the writer notes on the
+        // system's clock.
+        if (DtDevice_GetTimeOfDay(context->device, &time) != DTAPI_OK) {
+            av_log(s, AV_LOG_ERROR, "Could not get the time of the card\n");
+            return AVERROR(EIO);
+        }
+        now_ns = tod_ns(time);
+        now_us = av_gettime_relative();
+        is_known = DtOutpChannel_GetNextFrameTime(context->output, &time) == DTAPI_OK;
+        place_ns = tod_ns(time);
+        if (!is_known && now_us - context->start_us > GRID_WAIT_US) {
+            // A card that does not tell its frame grid
+            place_ns = now_ns + level * context->frame_ns;
+            is_known = 1;
+        }
+
+        what = FF_DEKTEC_PLACE_FILL;
+        if (oldest != INT64_MIN && no_more) {
+            // The frames that remain at the end of the stream go out in order
+            what = FF_DEKTEC_PLACE_TAKE;
+            is_known = 0;
+        } else if (oldest != INT64_MIN && has_ref && is_known) {
+            due_ns = frame_time_ns(context, oldest) + ref + (now_ns - now_us * 1000) +
+                     context->delay_ns;
+            what = ff_dektec_sched_place(due_ns, place_ns, context->frame_ns,
+                                         context->is_first);
+        }
+        av_log(s, AV_LOG_TRACE, "At %"PRId64" us: the card holds %d of %d frames, "
+               "the grid is %s, frame %"PRId64" is due %"PRId64" us after the place: %s\n",
+               now_us, level, capacity, is_known ? "known" : "not known",
+               oldest == INT64_MIN ? -1 : oldest, (due_ns - place_ns) / 1000,
+               what == FF_DEKTEC_PLACE_DROP ? "drop" :
+               what == FF_DEKTEC_PLACE_TAKE ? "take" : "fill");
+        if (what == FF_DEKTEC_PLACE_DROP) {
+            ret = drop_frame(s);
+        } else if (what == FF_DEKTEC_PLACE_TAKE) {
+            ret = send_frame(s);
+            context->is_first = 0;
+            if (is_known) {
+                int64_t offset = place_ns - due_ns;
+
+                context->offset_min = FFMIN(context->offset_min, offset);
+                context->offset_max = FFMAX(context->offset_max, offset);
+                context->offset_sum += offset;
+                context->offset_count++;
+            }
+        } else {
+            ret = send_filler(s);
+        }
+        if (ret < 0)
+            return ret;
+    }
+}
+
+/*
+ * The sender without the realtime option. Every frame goes to the card once, in order,
+ * when it is complete and the card has room. The card starts when it holds the reserve,
+ * and starts again that way after it ran out of frames.
+ */
+static int send_in_order(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+
+    for (;;) {
+        int level, has_room, capacity, reserve, no_more, ready;
+        int ret = card_level(s, &level, &has_room, &capacity);
+
+        if (ret < 0)
+            return ret;
+        reserve = card_reserve(s, capacity);
+        if (context->is_sending) {
+            ret = check_underflow(s);
+            if (ret < 0)
+                return ret;
+            if (ret > 0)
+                continue;
+        }
+
+        pthread_mutex_lock(&context->lock);
+        no_more = context->no_more;
+        // At the end of the stream a frame no longer waits for its audio and its data
+        ready = ff_sdi_packer_ready(context->packer,
+                                    no_more ? SDI_PAIR_FLUSH : SDI_PAIR_WAIT);
+        pthread_mutex_unlock(&context->lock);
+        if (ready < 0)
+            return ready;
+
+        if (ready && has_room) {
+            ret = send_frame(s);
+        } else if (!context->is_sending && level > 0 &&
+                   (level >= reserve || !has_room || (no_more && !ready))) {
+            ret = start_card(s);
+        } else if (no_more && !ready) {
+            return 0;
+        } else {
+            sender_wait(context);
+            ret = 0;
+        }
+        if (ret < 0)
+            return ret;
+    }
+}
+
+/* The sender's thread. Its error, if any, is for the writer to return. */
+static void *sender_thread(void *arg)
+{
+    AVFormatContext *s = arg;
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int ret = context->realtime ? send_realtime(s) : send_in_order(s);
+
+    pthread_mutex_lock(&context->lock);
+    context->sender_error = ret;
+    context->sender_done = 1;
+    pthread_cond_broadcast(&context->wake_writer);
+    pthread_mutex_unlock(&context->lock);
+    return NULL;
+}
+
+/* Start the sender. */
+static int start_sender(AVFormatContext *s)
 {
     DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
     int ret;
 
-    while ((ret = ff_sdi_packer_ready(context->packer, flush)) > 0) {
-        ret = send_frame(s);
-        if (ret < 0)
-            return ret;
+    ret = pthread_mutex_init(&context->lock, NULL);
+    if (ret)
+        return AVERROR(ret);
+    ret = pthread_cond_init(&context->wake_sender, NULL);
+    if (ret) {
+        pthread_mutex_destroy(&context->lock);
+        return AVERROR(ret);
+    }
+    ret = pthread_cond_init(&context->wake_writer, NULL);
+    if (ret) {
+        pthread_cond_destroy(&context->wake_sender);
+        pthread_mutex_destroy(&context->lock);
+        return AVERROR(ret);
+    }
+    context->has_lock = 1;
+    ret = pthread_create(&context->sender, NULL, sender_thread, s);
+    if (ret)
+        return AVERROR(ret);
+    context->has_sender = 1;
+    return 0;
+}
+
+/*
+ * Tell the sender that no packet follows, and wait until it has sent the frames that
+ * remain. Return the sender's error, or 0.
+ */
+static int stop_sender(AVFormatContext *s)
+{
+    DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
+    int ret = 0;
+
+    if (context->has_sender) {
+        pthread_mutex_lock(&context->lock);
+        context->no_more = 1;
+        pthread_cond_signal(&context->wake_sender);
+        pthread_mutex_unlock(&context->lock);
+        pthread_join(context->sender, NULL);
+        context->has_sender = 0;
+        ret = context->sender_error;
+    }
+    if (context->has_lock) {
+        pthread_cond_destroy(&context->wake_writer);
+        pthread_cond_destroy(&context->wake_sender);
+        pthread_mutex_destroy(&context->lock);
+        context->has_lock = 0;
     }
     return ret;
 }
 
-/*
- * When the card is about to run out of frames, send frames even if their ST 2038 data
- * is not complete. Call this only while the card is sending.
- *
- * The card is about to run out when its FIFO holds fewer than DUE_FRAMES frames, or
- * less than half its size, whichever is smaller. As long as that is so, the next frame
- * is sent if its audio is there. It goes with the data that has arrived; data that
- * arrives later is left out. Without a data stream no frame waits for data, and this
- * sends nothing.
- */
-static int send_due_frames(AVFormatContext *s, int fifo_size)
+/* Log what the output sent, on one line. */
+static void log_stats(AVFormatContext *s)
 {
     DekTecMuxContext *context = (DekTecMuxContext *)s->priv_data;
-    int64_t margin = FFMIN((int64_t)DUE_FRAMES * context->raw_frame_size, fifo_size / 2);
-    unsigned int result;
-    int fifo_load;
-    int ret;
+    const SdiPairStats *stats = ff_sdi_packer_stats(context->packer);
+    int64_t n = FFMAX(context->offset_count, 1);
 
-    for (;;) {
-        result = DtOutpChannel_GetFifoLoad(context->output, &fifo_load);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not get fifo load from DtOutpChannel\n");
-            return AVERROR(EIO);
-        }
-        if (fifo_load >= margin)
-            return 0;
-        ret = ff_sdi_packer_ready(context->packer, SDI_PAIR_DATA_DUE);
-        if (ret <= 0)
-            return ret;
-        ret = send_frame(s);
-        if (ret < 0)
-            return ret;
-    }
+    av_log(s, AV_LOG_VERBOSE, "Sent: frames=%"PRId64" dropped=%"PRId64" black=%"PRId64
+           " repeated=%"PRId64" underflows=%"PRId64" silent_frames=%"PRId64
+           " late_data=%"PRId64" writer_wait_us=%"PRId64"\n", context->frames_sent,
+           context->dropped_frames, context->black_frames, context->repeated_frames,
+           context->total_underflows, stats->silent_frames, stats->late_data,
+           context->writer_wait_us);
+    if (context->offset_count > 0)
+        av_log(s, AV_LOG_VERBOSE, "Frames started on the cable this long after they "
+               "were due, in microseconds: offset_min=%"PRId64" offset_avg=%"PRId64
+               " offset_max=%"PRId64"\n", context->offset_min / 1000,
+               context->offset_sum / n / 1000, context->offset_max / 1000);
 }
 
 #if HAVE_INTRINSICS_SSE2
@@ -677,7 +1122,6 @@ static int outpchannel_write_header(AVFormatContext *s)
     int vid_std;
     size_t raw_frame_size;
     AVRational rate;
-    int wait_images;
 
     av_log(s, AV_LOG_INFO, "DekTec write header: %s\n", s->url);
 
@@ -734,14 +1178,15 @@ static int outpchannel_write_header(AVFormatContext *s)
     av_log(s, AV_LOG_DEBUG, "vid_std=%d\n", vid_std);
 
     // Get the size of a raw frame of 10-bit symbols, which is how the FIFO stores a
-    // frame. send_due_frames() needs it to count the frames in the FIFO. Without it, a
-    // frame is never sent before its data is complete.
+    // frame. The output needs it to count the frames that the card holds.
     result = DtSdiView_RawFrameSize(vid_std, 10, &raw_frame_size);
     if (result == DTAPI_OK && raw_frame_size <= INT_MAX)
         context->raw_frame_size = (int)raw_frame_size;
-    else
-        av_log(s, AV_LOG_WARNING, "Could not get the size of a frame of %s\n",
+    if (context->raw_frame_size <= 0) {
+        av_log(s, AV_LOG_ERROR, "Could not get the size of a frame of %s\n",
                sdi_info->name);
+        return AVERROR(EINVAL);
+    }
 
     result = DtapiVidStd2IoStd(vid_std, ff_dektec_get_linkstd(standard), &io_standard,
                                &sub_value);
@@ -773,7 +1218,6 @@ static int outpchannel_write_header(AVFormatContext *s)
         av_log(s, AV_LOG_ERROR, "Could not set TX control to HOLD\n");
         return -1;
     }
-    context->is_preloading = 1;
 
     // CDTAPI's builder builds each frame in the card's buffer, without a copy, and
     // without the line CRCs, which the card fills in; the threads option gives it its
@@ -788,106 +1232,101 @@ static int outpchannel_write_header(AVFormatContext *s)
                               video_stream, audio_stream, -1);
     if (ret < 0)
         return ret;
-    // A frame waits at most ANC_WAIT_MS for its ST 2038 data. Counted in images, that is
-    // the images of ANC_WAIT_MS plus the frame's own.
+    context->video_index = video_stream->index;
+
+    // The reserve in frames, rounded up. A frame goes to the card that long before it
+    // starts on the cable, and until then it waits in the pairing for its audio and its
+    // data. So the delay is at least one frame more than the reserve, and no more than
+    // the reserve and what the pairing holds.
     rate = av_sdi_rate(sdi_info->picture_rate);
-    wait_images = (int)FFMIN(av_rescale_rnd(ANC_WAIT_MS, rate.num,
-                                            rate.den * (int64_t)1000, AV_ROUND_UP) + 1,
-                             SDI_PAIR_MAX_IMAGES);
-    ret = ff_sdi_packer_find_anc_stream(context->packer, s, wait_images, 1);
+    context->frame_rate = rate;
+    context->frame_ns = av_rescale(1000000000, rate.den, rate.num);
+    context->reserve = (int)av_rescale_rnd(context->reserve_ms, rate.num,
+                                           rate.den * (int64_t)1000, AV_ROUND_UP);
+    context->delay_ns = av_clip64(context->delay_ms * (int64_t)1000000,
+                                  (context->reserve + 1) * context->frame_ns,
+                                  (context->reserve + SDI_PAIR_MAX_IMAGES - 1) *
+                                  context->frame_ns);
+    if (context->realtime && context->delay_ns != context->delay_ms * (int64_t)1000000)
+        av_log(s, AV_LOG_WARNING, "A delay of %d ms does not go with a reserve of %d ms "
+               "in %s; the delay is %"PRId64" ms\n", context->delay_ms,
+               context->reserve_ms, sdi_info->name, context->delay_ns / 1000000);
+    context->offset_min = INT64_MAX;
+    context->offset_max = INT64_MIN;
+    ff_dektec_ref_init(&context->ref, REF_WINDOW_NS);
+
+    // A frame waits for its ST 2038 data until a packet of a later frame arrives, or
+    // until the pairing is full. With the realtime option it waits no longer than
+    // until the card needs it.
+    ret = ff_sdi_packer_find_anc_stream(context->packer, s, SDI_PAIR_MAX_IMAGES);
     if (ret < 0)
         return ret;
+    if (context->realtime) {
+        // An empty place gets the last frame again
+        ret = ff_sdi_packer_keep_last(context->packer);
+        if (ret < 0)
+            return ret;
+    }
 
+    ret = start_sender(s);
+    if (ret < 0)
+        return ret;
     return 1;
 }
 
 static int outpchannel_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     DekTecMuxContext* context = (DekTecMuxContext*)s->priv_data;
-    int fifo_size = 0;
-    unsigned int result = 0;
+    int64_t start_us = av_gettime_relative();
+    int64_t newest;
     int ret;
 
-    result = DtOutpChannel_GetFifoSize(context->output, &fifo_size);
-    if (result != DTAPI_OK) {
-        av_log(s, AV_LOG_ERROR, "Could not write to DtOutpChannel\n");
-        return -1;
-    }
+    pthread_mutex_lock(&context->lock);
+    // A source that is faster than the card waits here until the sender has taken a
+    // frame. The pairing leaves out an image for which it has no room.
+    while (pkt->stream_index == context->video_index && !context->sender_done &&
+           ff_sdi_packer_is_full(context->packer))
+        pthread_cond_wait(&context->wake_writer, &context->lock);
+    ret = context->sender_done ? context->sender_error : 0;
+    if (context->sender_done && ret == 0)
+        ret = AVERROR(EIO);
+    if (ret >= 0) {
+        newest = ff_sdi_packer_newest_frame(context->packer);
+        ret = ff_sdi_packer_add(context->packer, pkt);
+        if (ret >= 0 && ff_sdi_packer_newest_frame(context->packer) != newest) {
+            // A new image: note when it arrived against its timestamp
+            int64_t now_ns = av_gettime_relative() * 1000;
 
-    // send_frame() makes the card start sending once the FIFO is three quarters full
-    ret = ff_sdi_packer_add(context->packer, pkt);
-    if (ret >= 0)
-        ret = send_ready_frames(s, 0);
-    if (ret < 0)
-        return ret;
-
-    // While frames are built in its buffer the channel fills in nothing: a frame that
-    // comes too late leaves the card without data, and the receiver loses the signal.
-    // The formatter reports that while it runs; a card that ran dry altogether reports
-    // it on its DMA side only. The card then goes on when frames come again, on a frame
-    // grid of its own, and in 3G level B with each picture possibly in the other field.
-    // So the output starts again as it started: the frames in the FIFO are dropped, and
-    // it holds until the buffer is filled again.
-    if (!context->is_preloading) {
-        int flags = 0;
-        int latched = 0;
-        result = DtOutpChannel_GetFlags(context->output, &flags, &latched);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not get flags from DtOutpChannel\n");
-            return -1;
-        }
-        if ((latched & (DTAPI_TX_FIFO_UFL | DTAPI_TX_DMA_UFL)) != 0) {
-            TIMED_LOG(s, AV_LOG_WARNING, "The card ran out of frames to send before "
-                      "frame %"PRId64": holding and starting again\n",
-                      context->frames_sent);
-            context->total_underflows++;
-            result = DtOutpChannel_ClearFifo(context->output);
-            if (result == DTAPI_OK)
-                result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_HOLD);
-            if (result != DTAPI_OK) {
-                av_log(s, AV_LOG_ERROR, "Could not start DtOutpChannel again: %s\n",
-                       DtapiResult2Str(result));
-                return AVERROR(EIO);
-            }
-            context->is_preloading = 1;
+            newest = ff_sdi_packer_newest_frame(context->packer);
+            ff_dektec_ref_add(&context->ref, now_ns,
+                              now_ns - frame_time_ns(context, newest));
         }
     }
-
-    // Send a frame that waits for its data if the card is about to run out of frames
-    if (!context->is_preloading) {
-        ret = send_due_frames(s, fifo_size);
-        if (ret < 0)
-            return ret;
-    }
-
-    return 1;
+    context->writer_wait_us = FFMAX(context->writer_wait_us,
+                                    av_gettime_relative() - start_us);
+    pthread_cond_signal(&context->wake_sender);
+    pthread_mutex_unlock(&context->lock);
+    return ret < 0 ? ret : 1;
 }
 
 static int outpchannel_write_trailer(AVFormatContext *s)
 {
     DekTecMuxContext* context = (DekTecMuxContext*)s->priv_data;
     unsigned int result = 0;
-
     int ret;
 
-    // The frames still waiting for their audio go out with what audio there is
-    ret = send_ready_frames(s, 1);
+    // The sender sends the frames that remain; those still waiting for their audio or
+    // their data go out with what there is
+    ret = stop_sender(s);
     if (ret < 0)
         av_log(s, AV_LOG_ERROR, "Could not send the last frames\n");
+    log_stats(s);
     av_log(s, AV_LOG_INFO, "Total underflows: %"PRId64"\n", context->total_underflows);
 
-    // A stream shorter than the preload has not started going out yet.
-    if (context->is_preloading) {
-        result = DtOutpChannel_SetTxControl(context->output, DTAPI_TXCTRL_SEND);
-        if (result != DTAPI_OK) {
-            av_log(s, AV_LOG_ERROR, "Could not set TX control to SEND\n");
-            return -1;
-        }
-        context->is_preloading = 0;
-    }
-
-    // Sends what the FIFO still holds before the channel stops.
-    result = DtOutpChannel_Detach(context->output, DTAPI_WAIT_UNTIL_SENT);
+    // Sends what the FIFO still holds before the channel stops. A card that never
+    // started holds nothing to send.
+    result = DtOutpChannel_Detach(context->output, context->is_sending
+                                  ? DTAPI_WAIT_UNTIL_SENT : DTAPI_INSTANT_DETACH);
     if (result != DTAPI_OK) {
         av_log(s, AV_LOG_ERROR, "Could not detach from DtOutpChannel\n");
         return -1;
@@ -1522,6 +1961,12 @@ static int ff_dektec_write_trailer(AVFormatContext *s)
     return context->write_trailer(s);
 }
 
+/* A sender that the trailer did not stop, after an error, is stopped here. */
+static void ff_dektec_deinit(AVFormatContext *s)
+{
+    stop_sender(s);
+}
+
 static int ff_dektec_list_output_devices(AVFormatContext *s, struct AVDeviceInfoList *device_list)
 {
     return ff_dektec_list_devices(device_list, 1);
@@ -1547,5 +1992,6 @@ const FFOutputFormat ff_dektec_muxer = {
     .write_header     = ff_dektec_write_header,
     .write_packet     = ff_dektec_write_packet,
     .write_trailer    = ff_dektec_write_trailer,
+    .deinit           = ff_dektec_deinit,
     .get_device_list  = ff_dektec_list_output_devices,
 };

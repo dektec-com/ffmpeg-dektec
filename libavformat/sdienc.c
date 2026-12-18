@@ -352,8 +352,8 @@ static int sdi_init(AVFormatContext *s)
     if (ret < 0)
         return ret;
     // A file is not written in real time, so a frame can wait for its data as long as
-    // it waits for its audio. The wait does not adapt.
-    ret = ff_sdi_packer_find_anc_stream(sdi->packer, s, SDI_PAIR_AUDIO_IMAGES, 0);
+    // it waits for its audio.
+    ret = ff_sdi_packer_find_anc_stream(sdi->packer, s, SDI_PAIR_AUDIO_IMAGES);
     if (ret < 0)
         return ret;
     ff_sdi_packer_count_places(sdi->packer);

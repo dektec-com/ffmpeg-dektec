@@ -1,0 +1,41 @@
+due after the place, in frames; the first frame; a later frame
+ -1.5  drop  drop
+ -1.0  drop  drop
+ -0.7  drop  drop
+ -0.6  drop  take
+ -0.5  take  take
+  0.0  take  take
+  0.5  take  take
+  0.6  fill  take
+  0.7  fill  fill
+  1.0  fill  fill
+  1.5  fill  fill
+equal clocks, due 0.3 frame after a place: taken 20000, dropped 0, filled 0, due 12.0 to 12.0 ms after the place, drop and fill in turn: no
+equal clocks, due 0.6 frame after a place: taken 19999, dropped 0, filled 1, due -16.0 to -16.0 ms after the place, drop and fill in turn: no
+equal clocks, the first frames too old: taken 20000, dropped 3, filled 0, due -10.0 to -10.0 ms after the place, drop and fill in turn: no
+a source that is faster: taken 30000, dropped 3, filled 0, due -25.0 to 15.0 ms after the place, drop and fill in turn: no
+a source that is slower: taken 29997, dropped 0, filled 3, due -15.0 to 25.0 ms after the place, drop and fill in turn: no
+a source that never stops: taken 600, dropped 0, filled 6, fell behind 0 times, on the cable 247 to 247 ms after arrival before the stop and 247 to 247 ms at the end
+a source that stops and delivers what it held back: taken 577, dropped 23, filled 29, fell behind 1 times, on the cable 247 to 247 ms after arrival before the stop and 247 to 247 ms at the end
+a source that stops and goes on where it stopped: taken 587, dropped 13, filled 44, fell behind 1 times, on the cable 247 to 247 ms after arrival before the stop and 247 to 247 ms at the end
+first frames that arrive late, grid 25 ms off: taken 595, dropped 5, filled 11, fell behind 0 times, on the cable 265 to 265 ms after arrival before the stop and 265 to 265 ms at the end
+first frames that arrive late, grid 30 ms off: taken 594, dropped 6, filled 11, fell behind 0 times, on the cable 230 to 230 ms after arrival before the stop and 230 to 230 ms at the end
+first frames that arrive late, grid 35 ms off: taken 594, dropped 6, filled 11, fell behind 0 times, on the cable 235 to 235 ms after arrival before the stop and 235 to 235 ms at the end
+before any image
+at     0 ms: none
+images that arrive late at the start
+at     0 ms: 200.0 ms
+at   120 ms: 80.0 ms
+at   360 ms: 36.0 ms
+a source that is slower than the card
+at  1360 ms: 36.0 ms
+at  2360 ms: 38.5 ms
+at  3360 ms: 41.0 ms
+at  4360 ms: 43.5 ms
+after a silence
+at  5260 ms: 45.8 ms
+at  9360 ms: 45.8 ms
+times before 0
+at   -40 ms: 7.0 ms
+at   700 ms: 9.0 ms
+at   800 ms: 9.0 ms

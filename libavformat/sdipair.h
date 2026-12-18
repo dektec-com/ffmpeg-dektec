@@ -98,24 +98,11 @@ int ff_sdi_pair_add_audio(SdiPair *pair, const AVPacket *pkt, AVRational time_ba
  *
  * max_images is between 1 and SDI_PAIR_MAX_IMAGES.
  *
- * If adapt is nonzero, the pairing measures how late the data really arrives and
- * shortens the wait to match:
- *  - For each data packet it records the lag: the number of later images that had
- *    already arrived. A packet that arrives before its own image has a lag of -1.
- *  - It keeps the largest lag of the last 30 to 60 seconds. If fewer than 16 frames
- *    have had data in 30 seconds, the period runs on until 16 frames have had data.
- *  - A frame then waits until the pairing holds that lag plus 2 images, but never more
- *    than max_images. This is one image more than the data has needed so far.
- *  - Until 16 frames have had data, there is too little to measure, and a frame waits
- *    until the pairing holds max_images images.
- *
- * So a frame does not wait when its data arrives before its image. A packet that
- * arrives after ff_sdi_pair_take() has taken its frame is left out, but its lag is
- * recorded, so the frames after it wait longer.
+ * A packet that arrives after ff_sdi_pair_take() has taken its frame is left out.
  *
  * @return 0, or a negative error code
  */
-int ff_sdi_pair_expect_data(SdiPair *pair, int max_images, int adapt);
+int ff_sdi_pair_expect_data(SdiPair *pair, int max_images);
 
 /**
  * Add a packet of the data stream, whose timestamps count in time_base. The pairing
@@ -163,6 +150,37 @@ enum {
 int ff_sdi_pair_ready(const SdiPair *pair, int nb_samples, int flush);
 
 /**
+ * What the pairing has counted since it was allocated.
+ */
+typedef struct SdiPairStats {
+    int64_t frames;          ///< frames taken
+    int64_t silent_frames;   ///< frames taken with silence for audio that was missing
+    int64_t late_data;       ///< data packets left out or dropped as late
+} SdiPairStats;
+
+/**
+ * Return the pairing's counts.
+ */
+const SdiPairStats *ff_sdi_pair_stats(const SdiPair *pair);
+
+/**
+ * Return the frame number of the oldest image that the pairing holds, or INT64_MIN
+ * when it holds none.
+ */
+int64_t ff_sdi_pair_oldest_frame(const SdiPair *pair);
+
+/**
+ * Return the frame number of the image added last, or INT64_MIN before any.
+ */
+int64_t ff_sdi_pair_newest_frame(const SdiPair *pair);
+
+/**
+ * Tell whether the pairing holds SDI_PAIR_MAX_IMAGES images. The next frame is then
+ * ready in any case, and a caller that must lose no image adds none until one is taken.
+ */
+int ff_sdi_pair_is_full(const SdiPair *pair);
+
+/**
  * Take the next frame: move its image into video, and copy its nb_samples samples into
  * samples, silence where the audio has none. Call it only when ff_sdi_pair_ready()
  * says the frame is ready.
@@ -170,5 +188,13 @@ int ff_sdi_pair_ready(const SdiPair *pair, int nb_samples, int flush);
  * @return 0, or a negative error code
  */
 int ff_sdi_pair_take(SdiPair *pair, AVPacket *video, uint8_t *samples, int nb_samples);
+
+/**
+ * Take the next frame as ff_sdi_pair_take() does, for a caller that leaves the frame
+ * out. The frame is not counted as taken, and silence in it is not counted.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_pair_drop(SdiPair *pair, AVPacket *video, uint8_t *samples, int nb_samples);
 
 #endif /* AVFORMAT_SDIPAIR_H */

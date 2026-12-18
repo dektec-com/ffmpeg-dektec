@@ -22,7 +22,7 @@ OBJS-$(CONFIG_CACA_OUTDEV)               += caca.o
 OBJS-$(CONFIG_DECKLINK_OUTDEV)           += decklink_enc.o decklink_enc_c.o decklink_common.o
 OBJS-$(CONFIG_DECKLINK_INDEV)            += decklink_dec.o decklink_dec_c.o decklink_common.o
 OBJS-$(CONFIG_DEKTEC_INDEV)              += dektec_dec.o dektec_common.o
-OBJS-$(CONFIG_DEKTEC_OUTDEV)             += dektec_enc.o dektec_common.o
+OBJS-$(CONFIG_DEKTEC_OUTDEV)             += dektec_enc.o dektec_common.o dektec_sched.o
 OBJS-$(CONFIG_LIBCDTAPI_NMOS)            += dektec_nmos.o
 OBJS-$(CONFIG_DSHOW_INDEV)               += dshow_crossbar.o dshow.o dshow_enummediatypes.o \
                                             dshow_enumpins.o dshow_filter.o \
@@ -78,4 +78,5 @@ SKIPHEADERS-$(CONFIG_V4L2_OUTDEV)        += v4l2-common.h
 SKIPHEADERS-$(CONFIG_ALSA)               += alsa.h
 SKIPHEADERS-$(CONFIG_SNDIO)              += sndio.h
 
+TESTPROGS-$(CONFIG_DEKTEC_OUTDEV)        += dektec_sched
 TESTPROGS-$(CONFIG_JACK_INDEV)           += timefilter

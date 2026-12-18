@@ -304,27 +304,11 @@ is, HLG or PQ and BT.2020 among it, from the frame's colour properties as the
 packets into the frames, as the @code{sdi} muxer does.
 
 The data stream is not interleaved with the video, so a frame's packets can
-arrive after the images of later frames. A frame therefore waits for its
-packets before it is sent:
-@itemize
-@item
-The wait ends as soon as a packet of a later frame arrives.
-@item
-Otherwise a frame waits at most 200 ms.
-@item
-The output measures how late the packets arrive, and shortens the wait to one
-frame more than the most delayed packet needed. It does so once 16 frames have
-had packets. It measures over the last 30 to 60 seconds, or longer when fewer
-than 16 frames have had packets in that time.
-@item
-A frame does not wait when its packets arrive before its image.
-@item
-A frame is sent without waiting longer when the card has fewer than two frames
-left to send, or less than half its buffer, whichever is less.
-@end itemize
-
-A packet that arrives after its frame was sent is left out. A warning gives the
-number of packets left out. The frames after such a packet wait longer.
+arrive after the images of later frames, and so can its audio. A frame
+therefore waits for them until it is sent. A packet that arrives after its
+frame was sent is left out, and a frame whose audio has not arrived goes out
+with silence. The output gives the number of both when it closes, with
+@code{-loglevel verbose}.
 
 So the ancillary data of an SDI input can go out with the video, also through
 filters. Set the @code{dektec} input's @option{smpte2038} option for that:
@@ -338,14 +322,59 @@ builds each image of the video stream as one picture in room the card lends,
 and the card puts the pictures into field 1 and field 2 of the interface's
 frames in turn.
 
-The output fills three quarters of the card's buffer before it starts sending.
-A frame that comes too late leaves the card without data, as the output fills
-nothing in, and the receiver loses the signal. The card would then go on when
-frames come again, on a frame grid of its own, and in 3G level B with a picture
-possibly in the other field. So the output starts again as it started: it
-drops the frames in the card's buffer, logs the frame the card ran out before,
-and fills three quarters of the buffer again before it sends. It gives the
-number of times when it closes.
+On an SDI port a thread of the output builds the frames and gives them to the
+card, so that the program that writes does not wait for that. How it sends
+depends on the @option{realtime} option.
+
+With @option{realtime}, the default, the source delivers at its own rate, as
+an SDI or a network input does, or a file read with @option{-re}. Every frame
+then starts on the cable a fixed time after it arrived: the @option{delay}
+option, 240 ms by default. That time is the same with and without a data
+stream, and in every standard.
+@itemize
+@item
+The card starts when the output opens, with black frames, so that the receiver
+has a signal from the start.
+@item
+A frame is due at its timestamp plus the delay. The output takes the frames
+that arrived soonest after their timestamps in the last ten seconds as arriving
+on time.
+@item
+The card sends on a frame grid of its own, so a frame starts at the place on
+the grid nearest to its due time: the first frame within half a frame of it,
+and later frames within five eighths of a frame.
+@item
+A frame goes to the card the time of the @option{reserve} option before it
+starts, with the audio and the data that have arrived by then.
+@item
+A place for which no frame has arrived gets the last frame again, with silence
+and without its data, and a black frame when the last frame is older than half
+a second.
+@item
+A frame that arrives too late for its place is dropped. The clock of the source
+and the clock of the card differ, so now and then a frame is dropped or sent
+again.
+@item
+A source that stops for a while and then delivers what it held back loses those
+frames. When it goes on where it stopped instead, every frame is too late. After
+half a second of such frames the output takes the frames as they then arrive as
+arriving on time, and says so.
+@end itemize
+
+Without @option{realtime} the source may be faster than the card, as a file is
+that @command{ffmpeg} reads as fast as it can. Every frame then goes out once,
+in order and complete, and the card sets the pace: the program that writes
+waits when the output holds 16 frames. Nothing goes out before the first
+frame of the source, and the card starts when it holds the reserve. The
+@option{delay} option has no meaning then.
+
+A frame that comes too late leaves the card without data, and the receiver
+loses the signal. That can still happen when the computer is too busy to build
+a frame in time. The card would then go on when frames come again, on a frame
+grid of its own, and in 3G level B with a picture possibly in the other field.
+So the output starts again as it started: it drops the frames in the card's
+buffer, logs the frame the card ran out before, and fills the reserve again
+before the card sends. It gives the number of times when it closes.
 
 @subsection Options
 
@@ -375,6 +404,27 @@ Force 10-bit video output.
 Automatic pixel format conversion is done to get the right pixel format for the
 hardware.
 
+@item delay
+Set how long after a frame arrives it starts on the cable of an SDI port, in
+ms, with @option{realtime}. Default is 240. It is at least one frame more than
+the reserve, and at most 15 frames more; the output says so when it changes
+the value. A longer delay gives the audio and the data of a frame more time to
+arrive.
+
+@item realtime
+Tell the output of an SDI port that the source delivers at its own rate.
+Default is true: a frame goes out a fixed delay after it arrived, a frame that
+is too late is dropped, and a place without a frame is filled. With false every
+frame goes out once and the card sets the pace, which a source that is faster
+than real time needs.
+
+@item reserve
+Set how long before it starts on the cable a frame goes to the card of an SDI
+port, in ms. Default is 120, between 80 and 200. It is rounded up to whole
+frames, and it is no more than the card can hold, which is 10 frames in 2160p.
+A larger reserve lets the output be late by more before the card runs out of
+frames.
+
 @item sdi_standard
 Force a specific SDI standard, in the form of the @code{sdi} muxer's
 @option{sdi_standard}, e.g. @samp{SD576i}, @samp{HD1080i}, @samp{3G1080p},
@@ -392,7 +442,7 @@ The default. Start 4 threads, and divide each frame as its standard calls for: 4
 pieces for 2160p50 and 2160p60, 2 for 2160p24 to 2160p30, and none up to 3G-SDI,
 where the threads stay idle.
 @item 1
-One thread: the thread that writes does the whole frame.
+One thread: the output's thread does the whole frame.
 @item 2 or more
 Start that many threads, and divide every frame into as many pieces.
 @end table

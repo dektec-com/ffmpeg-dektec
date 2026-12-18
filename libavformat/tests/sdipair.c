@@ -118,7 +118,7 @@ static int run(const char *title, const struct Step *steps, int nb_steps, int au
         av_new_packet(sound, sizeof(samples)) < 0)
         goto end;
     memset(sound->data, 0, sound->size);
-    ret = ff_sdi_pair_expect_data(pair, max_images, 0);
+    ret = ff_sdi_pair_expect_data(pair, max_images);
     for (int i = 0; ret >= 0 && i < nb_steps; i++) {
         const struct Step *s = &steps[i];
         switch (s->what) {
@@ -166,14 +166,13 @@ static const struct Part *part_of(const struct Part *parts, int frame)
 /*
  * Feed the pairing a long stream without audio and take each frame as soon as it is
  * ready. parts describes the stream; the last part ends it. A frame waits for its data
- * at most until the pairing holds eight images, and adapt is passed to
- * ff_sdi_pair_expect_data().
+ * at most until the pairing holds eight images.
  *
  * For each part this prints the smallest and largest number of images that the pairing
  * held when a frame was taken, counting the frame's own, and the number of late
  * packets.
  */
-static int run_stream(const char *title, const struct Part *parts, int adapt)
+static int run_stream(const char *title, const struct Part *parts)
 {
     SdiPair *pair = ff_sdi_pair_alloc((AVRational){ 25, 1 }, 0);
     AVPacket *pkt = av_packet_alloc();
@@ -189,7 +188,7 @@ static int run_stream(const char *title, const struct Part *parts, int adapt)
     printf("%s\n", title);
     if (!pair || !pkt || !video || !data || av_new_packet(pkt, 1) < 0)
         goto end;
-    ret = ff_sdi_pair_expect_data(pair, SDI_PAIR_AUDIO_IMAGES, adapt);
+    ret = ff_sdi_pair_expect_data(pair, SDI_PAIR_AUDIO_IMAGES);
     for (int f = 0; ret >= 0 && f < end + SDI_PAIR_MAX_IMAGES; f++) {
         const struct Part *p;
 
@@ -290,21 +289,12 @@ int main(void)
     // A stream in four stages:
     //  1. Every frame has data, with a lag of 3.
     //  2. One frame in ten has data, with the same lag.
-    //  3. The data arrives before its image, for longer than two periods, so that the
-    //     pairing forgets the lag of 3.
-    //  4. One frame has data with a lag of 2. An adapting pairing no longer waits, so
-    //     this packet is late.
+    //  3. The data arrives before its image.
+    //  4. One frame has data with a lag of 2, and waits for it.
     static const struct Part stream[] = {
         { 40, 1, 3 }, { 80, 10, 3 }, { 1600, 10, -1 }, { 2300, 10, -1 }, { 2301, 1, 2 },
         { 2400, 10, -1 }, { 0 },
     };
-    // One frame in 800 has data, with a lag of alternately 2 and 1. A period runs on
-    // until 16 frames have had data, so the pairing keeps the lag of 2 and no packet
-    // is late.
-    static struct Part seldom[25];
-
-    for (int i = 0; i < 24; i++)
-        seldom[i] = (struct Part){ 800 * (i + 1), 800, 2 - i % 2 };
 
     if (RUN("in order", in_order, 0, SDI_PAIR_AUDIO_IMAGES) < 0 ||
         RUN("overtaken", overtaken, 0, SDI_PAIR_AUDIO_IMAGES) < 0 ||
@@ -313,9 +303,7 @@ int main(void)
         RUN("data due", data_due, 1, SDI_PAIR_AUDIO_IMAGES) < 0 ||
         RUN("wait three", wait_three, 1, 3) < 0 ||
         RUN("audio cap", audio_cap, 1, 12) < 0 ||
-        run_stream("stream, not adapting", stream, 0) < 0 ||
-        run_stream("stream, adapting", stream, 1) < 0 ||
-        run_stream("seldom, adapting", seldom, 1) < 0)
+        run_stream("stream", stream) < 0)
         return 1;
     return 0;
 }

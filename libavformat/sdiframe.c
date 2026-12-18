@@ -1056,6 +1056,10 @@ struct SdiPacker {
 
     SdiPair *pair;              ///< pairs the images and the audio into frames
     AVPacket *image_pkt;        ///< the image of the frame being built
+    AVPacket *last_pkt;         ///< the image of the frame built last, when the packer
+                                ///< keeps it; else NULL
+    int taken_samples;          ///< the samples of the frame taken and not built yet
+    DtSdiAncData taken_anc;     ///< and its ancillary packets
 
     int cadence_length;         ///< the places of the standard's audio cadence, or 0
     int place;                  ///< the next frame's place in it, 0 for the builder's own
@@ -1347,6 +1351,7 @@ void ff_sdi_packer_free(SdiPacker **packer)
     av_freep(&p->audio_buf);
     ff_sdi_pair_free(&p->pair);
     av_packet_free(&p->image_pkt);
+    av_packet_free(&p->last_pkt);
     av_packet_free(&p->anc_pkt);
     av_freep(&p->anc_packets);
     av_freep(&p->anc_words);
@@ -1378,8 +1383,7 @@ static void next_place(SdiPacker *p)
         p->place = p->place % p->cadence_length + 1;
 }
 
-int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images,
-                                  int adapt)
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images)
 {
     SdiPacker *p = packer;
     AVStream *anc_stream = NULL;
@@ -1404,7 +1408,7 @@ int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max
     if (!p->anc_pkt || !p->anc_packets || !p->anc_words || !p->anc_out || !p->anc_order)
         return AVERROR(ENOMEM);
     p->anc_stream = anc_stream;
-    return ff_sdi_pair_expect_data(p->pair, max_images, adapt);
+    return ff_sdi_pair_expect_data(p->pair, max_images);
 }
 
 int ff_sdi_packer_add(SdiPacker *packer, const AVPacket *pkt)
@@ -1433,6 +1437,33 @@ static int next_nb_samples(SdiPacker *p, int *nb_samples)
         DTAPI_OK)
         return AVERROR(EINVAL);
     return 0;
+}
+
+int64_t ff_sdi_packer_oldest_frame(const SdiPacker *packer)
+{
+    return ff_sdi_pair_oldest_frame(packer->pair);
+}
+
+int64_t ff_sdi_packer_newest_frame(const SdiPacker *packer)
+{
+    return ff_sdi_pair_newest_frame(packer->pair);
+}
+
+const struct SdiPairStats *ff_sdi_packer_stats(const SdiPacker *packer)
+{
+    return ff_sdi_pair_stats(packer->pair);
+}
+
+int ff_sdi_packer_is_full(const SdiPacker *packer)
+{
+    return ff_sdi_pair_is_full(packer->pair);
+}
+
+int ff_sdi_packer_keep_last(SdiPacker *packer)
+{
+    if (!packer->last_pkt)
+        packer->last_pkt = av_packet_alloc();
+    return packer->last_pkt ? 0 : AVERROR(ENOMEM);
 }
 
 int ff_sdi_packer_ready(SdiPacker *packer, int flush)
@@ -1623,41 +1654,38 @@ static void take_anc(SdiPacker *p, DtSdiAncData *anc)
     anc->NumPackets = out;
 }
 
-int ff_sdi_packer_build(SdiPacker *packer)
+/*
+ * Build a frame into the room the view describes: the image in pkt, the nb_samples
+ * samples in audio_in, and the ancillary packets in anc, or NULL for none. A frame the
+ * builder refuses is built black and silent, so that room a channel lent still holds a
+ * frame. The frame takes its place in the cadence.
+ */
+static int build_from(SdiPacker *p, const AVPacket *pkt, int nb_samples,
+                      DtSdiAncData *anc)
 {
-    SdiPacker *p = packer;
     DtSdiImage image = { 0 };
     DtSdiAudio audio = { 0 };
-    DtSdiAncData anc = { 0 };
     const AVFrame *frame;
     DtapiResult result;
-    int nb_samples;
-    int ret = next_nb_samples(p, &nb_samples);
+    int ret = 0;
 
-    if (ret < 0)
-        return ret;
-    ret = ff_sdi_pair_take(p->pair, p->image_pkt, p->audio_in, nb_samples);
-    if (ret < 0)
-        return ret;
-
-    if (p->anc_stream)
-        take_anc(p, &anc);
-
+    if (anc && anc->NumPackets == 0)
+        anc = NULL;
     image.Fields = DT_SDI_FIELDS_WOVEN;
     if (p->v210) {
         int stride = v210_stride(p->info->picture_width);
 
         image.Format = DT_SDI_PIXFMT_V210;
-        image.Planes[0] = p->image_pkt->data;
+        image.Planes[0] = pkt->data;
         image.Strides[0] = stride;
-        if (p->image_pkt->size < (int64_t)stride * p->info->picture_height) {
+        if (pkt->size < (int64_t)stride * p->info->picture_height) {
             av_log(p->log_ctx, AV_LOG_ERROR, "A v210 image of %d bytes, %d expected\n",
-                   p->image_pkt->size, stride * p->info->picture_height);
+                   pkt->size, stride * p->info->picture_height);
             ret = AVERROR_INVALIDDATA;
         }
         set_signalling(p, NULL);
     } else {
-        frame = (const AVFrame *)p->image_pkt->data;
+        frame = (const AVFrame *)pkt->data;
         // The colour is the frame's own, before any scaling
         set_signalling(p, frame);
         if (p->scale_context) {
@@ -1686,9 +1714,8 @@ int ff_sdi_packer_build(SdiPacker *packer)
             audio.FrameNumber = p->place;
         }
         result = DtSdiBuilder_Build(p->builder, p->view, &image,
-                                    p->audio_stream ? &audio : NULL,
-                                    anc.NumPackets > 0 ? &anc : NULL);
-        if (result != DTAPI_OK && anc.NumPackets > 0) {
+                                    p->audio_stream ? &audio : NULL, anc);
+        if (result != DTAPI_OK && anc) {
             // The frame goes without the packets rather than black
             if (!(p->warned_anc & ANC_LEFT_REFUSED))
                 av_log(p->log_ctx, AV_LOG_WARNING, "The builder refused a frame's "
@@ -1706,7 +1733,6 @@ int ff_sdi_packer_build(SdiPacker *packer)
             ret = AVERROR(EINVAL);
         }
     }
-    av_packet_unref(p->image_pkt);
     next_place(p);
     if (ret >= 0)
         return 0;
@@ -1714,6 +1740,80 @@ int ff_sdi_packer_build(SdiPacker *packer)
     // The room is filled all the same, black and silent
     DtSdiBuilder_Build(p->builder, p->view, NULL, NULL, NULL);
     return ret;
+}
+
+int ff_sdi_packer_take(SdiPacker *packer)
+{
+    SdiPacker *p = packer;
+    int ret = next_nb_samples(p, &p->taken_samples);
+
+    if (ret < 0)
+        return ret;
+    ret = ff_sdi_pair_take(p->pair, p->image_pkt, p->audio_in, p->taken_samples);
+    if (ret < 0)
+        return ret;
+    memset(&p->taken_anc, 0, sizeof(p->taken_anc));
+    if (p->anc_stream)
+        take_anc(p, &p->taken_anc);
+    return 0;
+}
+
+int ff_sdi_packer_build_taken(SdiPacker *packer)
+{
+    SdiPacker *p = packer;
+    int ret = build_from(p, p->image_pkt, p->taken_samples, &p->taken_anc);
+
+    if (p->last_pkt) {
+        av_packet_unref(p->last_pkt);
+        av_packet_move_ref(p->last_pkt, p->image_pkt);
+    } else {
+        av_packet_unref(p->image_pkt);
+    }
+    return ret;
+}
+
+int ff_sdi_packer_build(SdiPacker *packer)
+{
+    int ret = ff_sdi_packer_take(packer);
+
+    if (ret < 0)
+        return ret;
+    return ff_sdi_packer_build_taken(packer);
+}
+
+int ff_sdi_packer_build_again(SdiPacker *packer)
+{
+    SdiPacker *p = packer;
+    int nb_samples;
+    int ret;
+
+    if (!p->last_pkt || !p->last_pkt->data)
+        return ff_sdi_packer_build_black(p);
+    ret = next_nb_samples(p, &nb_samples);
+    if (ret < 0)
+        return ret;
+    if (p->audio_stream)
+        memset(p->audio_in, 0,
+               (size_t)nb_samples * p->stream_channels * p->bytes_per_sample);
+    return build_from(p, p->last_pkt, nb_samples, NULL);
+}
+
+int ff_sdi_packer_drop(SdiPacker *packer)
+{
+    DtSdiAncData anc = { 0 };
+    int nb_samples;
+    int ret = next_nb_samples(packer, &nb_samples);
+
+    if (ret < 0)
+        return ret;
+    ret = ff_sdi_pair_drop(packer->pair, packer->image_pkt, packer->audio_in,
+                           nb_samples);
+    if (ret < 0)
+        return ret;
+    if (packer->anc_stream)
+        take_anc(packer, &anc);
+    av_packet_unref(packer->image_pkt);
+    return 0;
 }
 
 int ff_sdi_packer_build_black(SdiPacker *packer)

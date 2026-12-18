@@ -210,7 +210,7 @@ void ff_sdi_packer_count_places(SdiPacker *packer);
  * error.
  *
  * A frame gets the packets that have its image's timestamp. It waits for them as
- * ff_sdi_pair_expect_data() describes, which also explains max_images and adapt.
+ * ff_sdi_pair_expect_data() describes, which also explains max_images.
  * Packets that arrive after their frame was built are left out, and their count is
  * logged.
  *
@@ -232,8 +232,7 @@ void ff_sdi_packer_count_places(SdiPacker *packer);
  *
  * @return 0, or a negative error code
  */
-int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images,
-                                  int adapt);
+int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max_images);
 
 /**
  * Hand the packer a packet of the video, the audio or the ST 2038 stream; one of
@@ -242,6 +241,36 @@ int ff_sdi_packer_find_anc_stream(SdiPacker *packer, AVFormatContext *s, int max
  * @return 0, or a negative error code
  */
 int ff_sdi_packer_add(SdiPacker *packer, const AVPacket *pkt);
+
+/**
+ * Return the frame number of the oldest image that the packer holds, or INT64_MIN when
+ * it holds none.
+ */
+int64_t ff_sdi_packer_oldest_frame(const SdiPacker *packer);
+
+/**
+ * Return the frame number of the image added last, or INT64_MIN before any.
+ */
+int64_t ff_sdi_packer_newest_frame(const SdiPacker *packer);
+
+/**
+ * Return what the packer's pairing has counted.
+ */
+const struct SdiPairStats *ff_sdi_packer_stats(const SdiPacker *packer);
+
+/**
+ * Tell whether the packer holds as many images as it can. The next frame is then ready
+ * in any case, and a caller that must lose no image adds none until one is taken.
+ */
+int ff_sdi_packer_is_full(const SdiPacker *packer);
+
+/**
+ * Make the packer keep the image of the frame it built last, for
+ * ff_sdi_packer_build_again(). It keeps a reference, not a copy.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_packer_keep_last(SdiPacker *packer);
 
 /**
  * Tell whether the next frame can be built; see ff_sdi_pair_ready() for flush.
@@ -263,6 +292,40 @@ int ff_sdi_packer_ready(SdiPacker *packer, int flush);
  * @return 0, or a negative error code
  */
 int ff_sdi_packer_build(SdiPacker *packer);
+
+/**
+ * The two steps of ff_sdi_packer_build(), for a caller with two threads. One thread adds
+ * packets, and the other takes and builds the frames.
+ *
+ * ff_sdi_packer_take() takes the next frame's image, audio and data out of the pairing.
+ * It needs the room of the view, to place the data. The caller keeps the thread that
+ * adds packets out while it runs. ff_sdi_packer_build_taken() then builds the frame into
+ * the room of the view. It touches nothing that the adding thread uses, so that thread
+ * can add packets meanwhile.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_packer_take(SdiPacker *packer);
+int ff_sdi_packer_build_taken(SdiPacker *packer);
+
+/**
+ * Build the frame that was built last again, into the room the view describes: its
+ * image, with silence and without its ancillary packets. Without such a frame, or when
+ * the packer does not keep it, the frame is black; see ff_sdi_packer_keep_last(). The
+ * frame takes its place in the cadence.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_packer_build_again(SdiPacker *packer);
+
+/**
+ * Drop the next frame, which ff_sdi_packer_ready() said is ready: its image, its audio
+ * and its data are taken and left out. The cadence of the frames that are built does not
+ * move.
+ *
+ * @return 0, or a negative error code
+ */
+int ff_sdi_packer_drop(SdiPacker *packer);
 
 /**
  * Build a black and silent frame into the room the view describes, such as field 2 of a

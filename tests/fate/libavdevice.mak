@@ -1,3 +1,8 @@
+# The timing rules of the dektec output, which need no card
+FATE_LIBAVDEVICE-$(CONFIG_DEKTEC_OUTDEV) += fate-dektec-sched
+fate-dektec-sched: libavdevice/tests/dektec_sched$(EXESUF)
+fate-dektec-sched: CMD = run libavdevice/tests/dektec_sched$(EXESUF)
+
 FATE_LIBAVDEVICE-$(CONFIG_JACK_INDEV) += fate-timefilter
 fate-timefilter: libavdevice/tests/timefilter$(EXESUF)
 fate-timefilter: CMD = run libavdevice/tests/timefilter
