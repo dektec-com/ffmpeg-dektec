@@ -197,7 +197,7 @@ FATE_DEKTEC-$(call ALLYES, DEKTEC_INDEV DEKTEC_OUTDEV SDI_MUXER FRAMEMD5_MUXER V
 # With the realtime option on, as it is by default, a thread of the output sends on the
 # card's clock: the card starts with black frames, and each frame of a source that is
 # read at its own rate goes out at its time. The test is in SD, which the emulated card
-# sends in real time on most machines; it asks for half of the source's 50 frames.
+# sends in real time on any machine; it asks for half of the source's 50 frames.
 FATE_DEKTEC_OUT += fate-dektec-sdi-out-realtime-576i50
 fate-dektec-sdi-out-realtime-576i50: CMD = dektec_sdi_out_realtime 3 25 -re -readrate_initial_burst 0.001 -f lavfi -i testsrc=s=720x576:r=25 -re -readrate_initial_burst 0.001 -f lavfi -i sine=r=48000 -t 2 -vf $(DEKTEC_VF_I) -af aresample,aformat=sample_fmts=s32 -c:a pcm_s24le -flags +bitexact -fflags +bitexact
 fate-dektec-sdi-out-realtime-576i50: CMP = oneline
