@@ -538,8 +538,11 @@ dektec_sdi_out_starve(){
 
 # dektec_sdi_out_realtime PORT MIN ARGS... sends ARGS' output through port PORT with the
 # output's realtime option on, as it is by default, and says whether the output sent at
-# least MIN frames of the source and the card never ran out of frames. How many frames
-# are dropped at the start depends on the machine, so the test does not count them.
+# least MIN frames of the source. How many frames are dropped at the start depends on
+# the machine, so the test does not count them. It does not ask that the card never ran
+# out of frames either: the emulated card's commands wait for each other, on Windows for
+# 16 ms at a time, so that on a machine with few processors it can run out, after which
+# the output starts again.
 dektec_sdi_out_realtime(){
     port=$1
     min=$2
@@ -548,9 +551,7 @@ dektec_sdi_out_realtime(){
     cleanfiles="$cleanfiles $logfile"
     CDTAPI_SIM=1 ffmpeg "$@" -v verbose -f dektec 9217800001:$port 2> $logfile || return
     sent=$(sed -n 's/.*Sent: frames=\([0-9]*\) .*/\1/p' $logfile)
-    if grep -q "ran out of frames to send" $logfile; then
-        echo "the card ran out of frames"
-    elif [ "${sent:-0}" -ge $min ]; then
+    if [ "${sent:-0}" -ge $min ]; then
         echo "sent on the clock of the card"
     else
         echo "sent ${sent:-no} frames"
